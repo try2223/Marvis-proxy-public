@@ -57,7 +57,7 @@
   "uskey_backend": "auto",
   "uskey_ctx_getter_rva": 0,
   "shim_dir": "",
-  "account_mode": "auto",
+  "account_mode": "manual",
   "active_account_id": 0,
   "qemu_bin": "",
   "qemu_rootfs": "",
