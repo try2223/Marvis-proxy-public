@@ -1,19 +1,14 @@
 /* ============================================================
-   pages/wiring.js —— 接线
+   pages/wiring.js —— 智能体（Agent 板块的上半页，原「接线」）
    把本机的 agent 工具（Claude Code / Codex / DSH / zcode）指向这个代理。
    写操作会改 ~/.claude 等目录；不给 key 也行 —— 服务端会自己发一把接入钥匙（mkx_）。
+   卡片上的「一键配置」不带任何参数：模型、思考强度、全部模型清单和能力上限都由
+   服务端按默认值一次写全（见 api/wire.py 的 default_model / DEFAULT_EFFORT）。
    ============================================================ */
 
 import {
-  api, h, esc, store, toast, toastError, ledTag,
+  api, h, esc, toast, toastError, ledTag,
 } from '../core.js';
-
-const EFFORTS = [
-  { v: '', label: '不指定' },
-  { v: 'low', label: 'low' },
-  { v: 'medium', label: 'medium' },
-  { v: 'high', label: 'high' },
-];
 
 export default {
   sub: '改写本机 agent 工具的配置，让它们把请求打到这个代理上。会先备份再改，rollback 能退回去。',
@@ -27,96 +22,36 @@ export default {
       agentsPayload = await api.get('/v1/wire/agents');
       modelsPayload = await api.get('/v1/wire/models');
     } catch (e) {
-      return { node: h(`<div class="notice is-bad">读不到接线信息：${esc(e.message)}</div>`) };
+      return { node: h(`<div class="notice is-bad">读不到配置信息：${esc(e.message)}</div>`) };
     }
 
     const agents = agentsPayload.agents || [];
-    const models = modelsPayload.models || [];
+    const modelCount = agentsPayload.model_count || 0;
+    /* 卡片上不再显示「当前模型 / 思考强度」：这两样已经由服务端一次写全，
+       摆出来只会让人以为还得自己挑。时间只留 月-日 时:分。 */
+    const fmtAt = (iso) => String(iso || '').slice(5, 16).replace('T', ' ');
 
-    /* ---- 客户端 key ---- */
-    const keyInput = h(`<input class="input mono" type="password" autocomplete="off"
-      placeholder="mvk_…（在「密钥」页创建）">`);
-    keyInput.value = store.clientKey;
-
-    const keyNote = h(`<p class="field-hint">
-      留空就行：服务端会自动发一把<strong>接入钥匙</strong>（<code>mkx_</code> 开头）写进配置，
-      它不在「密钥」页的列表里，也不用管，删了下次接线会重新发。
-      填了就写你填的那把（想让自己能单独停掉某个工具的对话，就填一把自己的）。</p>`);
-
-    keyInput.addEventListener('change', () => {
-      store.clientKey = keyInput.value.trim();
-    });
-
-    /* ---- 表单 ---- */
-    const modelSel = h(`<select class="select">
-      ${models.map((m) => `<option value="${esc(m.id)}">${esc(m.name || m.id)}</option>`).join('')}
-    </select>`);
-
-    const effortSel = h(`<select class="select">
-      ${EFFORTS.map((e) => `<option value="${esc(e.v)}">${esc(e.label)}</option>`).join('')}
-    </select>`);
-
-    const profileInput = h(`<input class="input" placeholder="DSH 专用，如 desktop">`);
-
-    const checkboxes = agents.map((a) => h(`
-      <label class="row-tight" style="gap:7px;cursor:${a.installed ? 'pointer' : 'not-allowed'};opacity:${a.installed ? 1 : 0.45}">
-        <input type="checkbox" value="${esc(a.id)}" ${a.installed ? 'checked' : ''} ${a.installed ? '' : 'disabled'}>
-        <span class="small">${esc(a.display_name)}</span>
-      </label>`));
-
-    const form = h(`
-      <div class="well" style="padding:16px">
-        <div class="form-row">
-          <div class="field grow">
-            <label class="field-label" for="w-model">模型</label>
-            <div id="w-model-slot">${''}</div>
-          </div>
-          <div class="field">
-            <label class="field-label" for="w-effort">思考强度</label>
-            <div id="w-effort-slot">${''}</div>
-          </div>
-          <div class="field">
-            <label class="field-label" for="w-profile">DSH profile</label>
-            <div id="w-profile-slot">${''}</div>
-          </div>
-        </div>
-        <div class="field" style="margin-top:14px">
-          <span class="field-label">目标工具</span>
-          <div class="row" id="w-agents">${''}</div>
-        </div>
-        <div class="field" style="margin-top:14px">
-          <label class="field-label" for="w-key">客户端 key</label>
-          <div id="w-key-slot">${''}</div>
-          <div id="w-key-note-slot">${''}</div>
-        </div>
-        <div class="row" style="margin-top:16px">
-          <button class="btn btn-primary" id="w-apply">接线</button>
-          <button class="btn btn-ghost" id="w-rollback">回滚</button>
-          <span class="small muted" id="w-target"></span>
-        </div>
-        <div class="stack" style="gap:6px;margin-top:12px" id="w-result"></div>
-      </div>`);
-
-    form.querySelector('#w-model-slot').appendChild(modelSel);
-    form.querySelector('#w-effort-slot').appendChild(effortSel);
-    form.querySelector('#w-profile-slot').appendChild(profileInput);
-    form.querySelector('#w-key-slot').appendChild(keyInput);
-    form.querySelector('#w-key-note-slot').appendChild(keyNote);
-    const agentsBox = form.querySelector('#w-agents');
-    checkboxes.forEach((c) => agentsBox.appendChild(c));
-
-    const targetEl = form.querySelector('#w-target');
-    function updateTarget() {
-      const ids = Array.from(agentsBox.querySelectorAll('input:checked')).map((i) => i.value);
-      targetEl.textContent = ids.length ? '将改动：' + ids.join('、') : '先勾选要改的工具';
+    /* 服务端 warnings 里混着「说明」和「真错误」。DSH 那条 profile 说明有大半行是
+       推断依据，整句摊在卡片上是三行朱红字，看着像出事了 —— 这里把它压成
+       「profile：web」一行灰字，原文挂 title。真错误（error / apply 失败）仍然红。 */
+    function hintLine(w) {
+      const text = String(w || '');
+      const m = text.match(/^DSH profile\s*[:：]\s*改的是\s*([^\s（(；;，,]+)/);
+      if (m) {
+        return `<div class="agent-hint" title="${esc(text)}">profile：${esc(m[1])}</div>`;
+      }
+      return `<div class="agent-warn">${esc(text)}</div>`;
     }
-    agentsBox.addEventListener('change', updateTarget);
-    updateTarget();
 
     /* ---- agent 卡片 ---- */
-    const cards = h(`<div class="agents">
-      ${agents.map((a) => `
-        <div class="agent">
+    const cardsWrap = h(`<div class="agents"></div>`);
+    const cardMeta = h(`<span class="shead-meta"></span>`);
+
+    /* 一张卡 = 状态 + 这个工具自己的两个按钮。按钮不带参数：写什么是服务端定的
+       默认模型 + 默认强度，卡片只决定「写哪一个工具」。 */
+    function cardEl(a) {
+      const wired = !!a.wired;
+      const el = h(`<div class="agent" data-agent="${esc(a.id)}">
           <div class="agent-top">
             <div class="agent-name">
               <span class="agent-glyph" aria-hidden="true">${esc(a.glyph || '·')}</span>
@@ -125,21 +60,16 @@ export default {
                 <div class="agent-sub">${esc(a.id)}</div>
               </div>
             </div>
-            ${ledTag(a.installed ? (a.wired ? '已接线' : '未接线') : '未安装',
+            ${ledTag(a.installed ? (a.wired ? '已配置' : '未配置') : '未安装',
               a.installed ? (a.wired ? 'ok' : 'idle') : 'warn')}
           </div>
 
           <div>
-            <div class="micro">当前模型</div>
-            <div class="agent-model">${esc(a.current && a.current.model ? a.current.model : '—')}</div>
-          </div>
-
-          <div>
-            <div class="micro">接线写入</div>
-            <div class="agent-model">${a.applied
-              ? `${esc(a.applied.model)}${a.applied.effort ? ' · ' + esc(a.applied.effort) : ''}`
-              : '<span class="muted">还没写过</span>'}</div>
-            ${a.applied ? `<div class="agent-path" style="margin-top:3px">${esc(a.applied.at || '')}</div>` : ''}
+            <div class="micro">写入</div>
+            <div class="agent-model">${wired
+              ? `全部 ${modelCount} 个模型可用`
+              : '<span class="muted">还没配置</span>'}</div>
+            ${a.applied ? `<div class="agent-path" style="margin-top:3px">${esc(fmtAt(a.applied.at))}</div>` : ''}
           </div>
 
           <div>
@@ -147,11 +77,111 @@ export default {
             ${(a.files || []).map((f) => `<div class="agent-path">${esc(f)}</div>`).join('') || '<div class="agent-path muted">—</div>'}
           </div>
 
-          ${a.current && a.current.base_url ? `<div class="agent-path">base_url ${esc(a.current.base_url)}</div>` : ''}
-          ${a.needs_restart ? '<div class="agent-warn">改完要重启这个工具才会生效</div>' : ''}
-          ${(a.warnings || []).map((w) => `<div class="agent-warn">${esc(w)}</div>`).join('')}
-        </div>`).join('')}
-    </div>`);
+          ${a.error ? `<div class="agent-warn">${esc(a.error)}</div>` : ''}
+          ${a.needs_restart ? '<div class="agent-hint">改完要重启这个工具才会生效</div>' : ''}
+          ${(a.warnings || []).map((w) => hintLine(w)).join('')}
+
+          <div class="agent-acts">
+            <button class="btn btn-primary btn-sm" data-act="wire"${a.installed ? '' : ' disabled'}>${wired ? '重新配置' : '一键配置'}</button>
+            <button class="btn btn-ghost btn-sm" data-act="restore"${wired ? '' : ' disabled'}>还原</button>
+            <span class="agent-note" data-slot="note"></span>
+          </div>
+        </div>`);
+
+      const wireBtn = el.querySelector('[data-act="wire"]');
+      const restoreBtn = el.querySelector('[data-act="restore"]');
+      const note = el.querySelector('[data-slot="note"]');
+      const setNote = (text, kind) => {
+        note.textContent = text || '';
+        note.className = 'agent-note' + (kind ? ' is-' + kind : '');
+      };
+
+      wireBtn.title = a.installed
+        ? `把 ${a.display_name} 一次配全：模型、能力上限、思考强度`
+        : '这个工具没装，配置不了';
+      restoreBtn.title = wired
+        ? `把 ${a.display_name} 的配置还原成配置之前的样子`
+        : '还没配置过，没有可还原的快照';
+
+      /* 一键配置 → 重新配置：卡片的标签跟着服务端快照走，写完刷新整排卡片。
+         stateWired 只在这个节点被换掉之前兜住「写成功了但刷新失败」的情况 ——
+         那种时候卡上不能还显示「一键配置」，否则用户会以为没写进去。 */
+      let stateWired = wired;
+      wireBtn.addEventListener('click', async () => {
+        wireBtn.disabled = true;
+        wireBtn.textContent = '配置中…';
+        setNote('');
+        try {
+          const r = await applyWithForce([a.id]);
+          const bad = failedOf(r.results)[0];
+          if (bad) throw new Error(bad.error || '配置失败');
+          const res = (r.results || [])[0] || {};
+          const warns = (r.warnings || []).concat(res.warnings || []);
+          stateWired = true;
+          // changed 为空 = 文件本来就长这样（例如路由早就手配过、被复用），
+          // 这时候说「已配置」会让人以为刚写了什么，直说没改动。
+          const touched = (res.changed || []).length;
+          toast(touched
+            ? `${a.display_name} 已配置为 ${r.display || r.model || '默认模型'}`
+            : `${a.display_name} 已经就是这个配置，没有改动`,
+            warns.length ? 'warn' : 'good');
+          await refreshCards().catch((e2) => {
+            setNote('已写入，但刷新状态失败：' + (e2.message || e2), 'warn');
+          });
+        } catch (e) {
+          setNote(e.message || String(e), 'bad');
+          toastError(e);
+        } finally {
+          wireBtn.disabled = !a.installed;
+          wireBtn.textContent = stateWired ? '重新配置' : '一键配置';
+          restoreBtn.disabled = !stateWired;
+        }
+      });
+
+      restoreBtn.addEventListener('click', async () => {
+        if (!stateWired) return;
+        if (!window.confirm(`还原会把 ${a.display_name} 的配置文件恢复成配置之前的样子，并删掉这次写的快照。继续？`)) return;
+        restoreBtn.disabled = true;
+        restoreBtn.textContent = '还原中…';
+        setNote('');
+        try {
+          const r = await rollbackWithForce([a.id]);
+          const bad = failedOf(r.results)[0];
+          if (bad) throw new Error(bad.error || '还原失败');
+          const untouched = (r.untouched || []).includes(a.id);
+          stateWired = false;
+          toast(untouched ? `${a.display_name} 没有快照，文件没动` : `${a.display_name} 已还原`,
+            untouched ? 'warn' : 'good');
+          await refreshCards().catch((e2) => {
+            setNote('已还原，但刷新状态失败：' + (e2.message || e2), 'warn');
+          });
+        } catch (e) {
+          setNote(e.message || String(e), 'bad');
+          toastError(e);
+        } finally {
+          restoreBtn.textContent = '还原';
+          restoreBtn.disabled = !stateWired;
+          wireBtn.textContent = stateWired ? '重新配置' : '一键配置';
+        }
+      });
+
+      return el;
+    }
+
+    function paintCards(list) {
+      cardsWrap.textContent = '';
+      list.forEach((a) => cardsWrap.appendChild(cardEl(a)));
+      const wired = list.filter((a) => a.wired).length;
+      const installed = list.filter((a) => a.installed).length;
+      cardMeta.textContent = `${wired} / ${installed} 已接`;
+    }
+
+    /* 写完重新拉一次 /v1/wire/agents：标签、当前模型、快照时间都以服务端为准，
+       不在浏览器里自己推断「现在算不算配过」。 */
+    async function refreshCards() {
+      const p = await api.get('/v1/wire/agents');
+      paintCards(p.agents || []);
+    }
 
     /* ---- 网关地址 ---- */
     const gw = agentsPayload.gateway || '';
@@ -163,108 +193,59 @@ export default {
     </div>`);
 
     /* ---- 写操作 ---- */
-    const applyBtn = form.querySelector('#w-apply');
-    const rollBtn = form.querySelector('#w-rollback');
-    const resultBox = form.querySelector('#w-result');
 
-    /* 服务端返回的 warnings 以前在这一层被丢掉了 —— 里面写着「写进配置的是本服务
-       自动发的 mkx_ 钥匙」这类话。用户看不到，就不知道自己的配置里到底是什么。 */
-    function showResult(lines) {
-      resultBox.textContent = '';
-      (lines || []).forEach((ln) => {
-        resultBox.appendChild(h(`<div class="notice is-${ln.kind || 'warn'}">${esc(ln.text)}</div>`));
-      });
-    }
+    /* 服务端每个 agent 的结果里没有 ok 字段：成功就是「没有 error」。
+       以前按 x.ok 判成功，永远算成 0 个（toast 一直是 0/N）。 */
+    const failedOf = (results) => (results || []).filter((x) => x.error);
 
-    /* 表单里填了就用填的，否则用 localStorage 里存的那把；都没有就是空串 ——
-       空串的含义是「我不给，让服务端发」，不是「出错了」。 */
-    function currentKey() {
-      return keyInput.value.trim() || store.clientKey || '';
-    }
+    /* 配置文件在上次写入后被外部改过时，适配器抛 DriftError，服务端把那句英文原样
+       转发过来。这种情况先问一句，再带 force 重来 —— 不静默覆盖别人的改动。 */
+    const isDrift = (msg) => /changed outside this tool|force=true/i.test(msg || '');
+    const ASK_FORCE_APPLY = '这个工具的配置在上次写入后被外部改过，强制写入会覆盖那些改动。继续？';
+    const ASK_FORCE_ROLLBACK = '这个工具的配置在上次写入后被外部改过，强制还原会覆盖现在的文件内容。继续？';
 
-    applyBtn.addEventListener('click', async () => {
-      const ids = Array.from(agentsBox.querySelectorAll('input:checked')).map((i) => i.value);
-      if (!ids.length) { toast('先勾选要改的工具', 'bad'); return; }
-      const key = currentKey();
-
-      const body = {
-        model: modelSel.value,
-        effort: effortSel.value || undefined,
-        agents: ids,
-        profile: profileInput.value.trim() || undefined,
-      };
-      // 没有 key 就不带：服务端会自己发一把接入钥匙（mkx_）写进配置。
-      // 以前这里直接 toast 拦回，把服务端已经允许的操作挡在了浏览器里 ——
-      // 全新机器上（库里一把 key 都没有）控制台会完全接不上线。
-      if (key) body.key = key;
-
-      applyBtn.disabled = true;
-      applyBtn.textContent = '接线中…';
-      showResult([]);
-      try {
-        const r = await api.post('/v1/wire/apply', body, key ? { 'X-API-Key': key } : undefined);
-        const results = r.results || [];
-        const okCount = results.filter((x) => x.ok).length;
-        toast(`接线完成：${okCount}/${results.length} 个工具已改写`,
-          okCount === results.length ? 'good' : 'bad');
-
-        const lines = [];
-        results.filter((x) => !x.ok).forEach((x) => lines.push({
-          kind: 'bad', text: `${x.agent || x.id}：${x.error || '失败'}`,
-        }));
-        (r.not_installed || []).forEach((id) => lines.push({
-          kind: 'warn', text: `${id} 没装，已跳过`,
-        }));
-        (r.warnings || []).forEach((w) => lines.push({ kind: 'warn', text: w }));
-        showResult(lines);
-      } catch (e) {
-        toastError(e);
-        showResult([{ kind: 'bad', text: e.message || String(e) }]);
-      } finally {
-        applyBtn.disabled = false;
-        applyBtn.textContent = '接线';
-      }
-    });
-
-    rollBtn.addEventListener('click', async () => {
-      const ids = Array.from(agentsBox.querySelectorAll('input:checked')).map((i) => i.value);
-      if (!ids.length) { toast('先勾选要回滚的工具', 'bad'); return; }
-      if (!window.confirm('回滚会把这些工具的配置恢复成快照。继续？')) return;
-      const key = currentKey();
-
-      // 回滚是把文件还原、不写任何 key，所以服务端根本不需要 key
-      // （`api/wire.py` 的 rollback 用 `_build(..., need_key=False)`）。
+    /* 一键配置不带 key，也不带模型/强度：服务端自己发接入钥匙（mkx_）、自己挑默认
+       模型和思考强度，一次把全部模型清单与能力上限写全。鉴权按 admin_token 判
+       （留空 = 本机免鉴权），跟 /admin/* 同一条。 */
+    async function callApply(ids, force) {
       const body = { agents: ids };
-      if (key) body.key = key;
+      if (force) body.force = true;
+      return api.post('/v1/wire/apply', body);
+    }
 
-      rollBtn.disabled = true;
-      rollBtn.textContent = '回滚中…';
-      showResult([]);
+    async function callRollback(ids, force) {
+      const body = { agents: ids };
+      if (force) body.force = true;
+      return api.post('/v1/wire/rollback', body);
+    }
+
+    async function applyWithForce(ids) {
       try {
-        const r = await api.post('/v1/wire/rollback', body, key ? { 'X-API-Key': key } : undefined);
-        toast('已回滚到快照', 'good');
-        const lines = (r.results || []).filter((x) => !x.ok).map((x) => ({
-          kind: 'bad', text: `${x.agent || x.id}：${x.error || '回滚失败'}`,
-        }));
-        showResult(lines);
+        return await callApply(ids, false);
       } catch (e) {
-        toastError(e);
-        showResult([{ kind: 'bad', text: e.message || String(e) }]);
-      } finally {
-        rollBtn.disabled = false;
-        rollBtn.textContent = '回滚';
+        if (!isDrift(e.message) || !window.confirm(ASK_FORCE_APPLY)) throw e;
+        return callApply(ids, true);
       }
-    });
+    }
 
-    root.appendChild(h(`<div class="shead">
-      <span class="shead-label">接线</span><span class="shead-rule"></span>
-      <span class="shead-meta">${agents.filter((a) => a.wired).length} / ${agents.filter((a) => a.installed).length} 已接</span>
-    </div>`));
-    root.appendChild(form);
-    root.appendChild(h(`<div class="shead">
+    async function rollbackWithForce(ids) {
+      try {
+        return await callRollback(ids, false);
+      } catch (e) {
+        if (!isDrift(e.message) || !window.confirm(ASK_FORCE_ROLLBACK)) throw e;
+        return callRollback(ids, true);
+      }
+    }
+
+    paintCards(agents);
+
+    const statusHead = h(`<div class="shead">
       <span class="shead-label">工具状态</span><span class="shead-rule"></span>
-    </div>`));
-    root.appendChild(cards);
+    </div>`);
+    statusHead.appendChild(cardMeta);
+
+    root.appendChild(statusHead);
+    root.appendChild(cardsWrap);
     root.appendChild(h(`<div class="shead">
       <span class="shead-label">接入点</span><span class="shead-rule"></span>
     </div>`));

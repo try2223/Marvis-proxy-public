@@ -11,6 +11,7 @@ import traceback
 import uuid
 
 from cap import image as image_cap
+from core.imgmeter import ImageMeter
 from core.store import iso, now
 
 
@@ -28,6 +29,8 @@ class TaskManager(object):
         self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="img")
         self._lock = threading.Lock()
         self._stopping = False   # 优雅退出：置位后正在轮询的任务立刻中止并如实标 interrupted
+        # 生图的额度点只能靠钱包差值量，见 core/imgmeter.py
+        self.meter = ImageMeter(store, config)
         self._recover()
 
     def _recover(self):
@@ -38,6 +41,9 @@ class TaskManager(object):
             self.store.x("UPDATE tasks SET state='failed', error=?, updated_at=? "
                          "WHERE state IN ('submitted','working')",
                          ("interrupted: 服务重启导致任务中断，请重新提交", now()))
+            # 重启时还没收口的那条生图用量：状态留 0（未知），点位窗口丢了，写明原因
+            self.store.x("UPDATE usage SET detail=detail||? WHERE kind='image' AND status=0",
+                         ("；进程重启，结果未知",))
         except Exception:
             traceback.print_exc()
 
@@ -119,8 +125,16 @@ class TaskManager(object):
                   error="%s（已重试 %d 次）" % (err or "failed", max_retry))
 
     def _attempt(self, task_id, row):
-        """返回 ('done'|'retry'|'fatal', 错误串)。done=已成功落盘。"""
+        """返回 ('done'|'retry'|'fatal', 错误串)。done=已成功落盘。
+
+        每一次真正提交到上游的尝试都会落一条 kind='image' 的用量（上游按次扣额度，
+        重试就是又花一份钱），状态与耗时在尝试结束时补写，点位由 imgmeter 事后回填。
+        """
         acc = None
+        win = None      # 计量窗口
+        uid = None      # 这条尝试对应的 usage 行
+        t_submit = 0.0
+        finished = False
         try:
             acc = self.pool.pick(row["client_key"], None)
             if acc is None:
@@ -132,14 +146,18 @@ class TaskManager(object):
                 if kind == "stage" and data.get("title"):
                     self._set(task_id, state="working")
 
-            r = image_cap.submit(acc, self.config, row["prompt"] or "", int(row["size"] or 1024),
-                                 conv_id, on_event=on_event)
+            win = self.meter.begin(acc)
+            t_submit = time.time()
+            r = image_cap.submit(acc, self.config, row["prompt"] or "", row["size"] or "1024",
+                                 conv_id, on_event=on_event,
+                                 hints=bool(self.config.get("image_prompt_hints", True)))
             if not r.get("ok"):
                 if r.get("status") == 401:
                     self.pool.on_unauthorized(acc["id"])
                     return "fatal", "submit_failed: 401 登录态过期"
                 return "retry", "submit_failed: %s" % (r.get("error") or r.get("status"))
             self._set(task_id, upstream_id=r["task_id"], state="working")
+            uid = self._log_image(acc, row)
 
             deadline = time.time() + float(self.config.get("image_timeout") or 480)
             interval = float(self.config.get("image_poll_interval") or 3)
@@ -164,16 +182,65 @@ class TaskManager(object):
                 arts = t.get("artifacts") or []
                 if arts:
                     self._save(task_id, acc, conv_id, arts[0])
+                    self._finish_image(uid, 200, t_submit)
+                    finished = True
                     return "done", ""
                 state = t.get("state") or ""
                 if state in ("TASK_STATE_FAILED", "TASK_STATE_CANCELED"):
                     # 云端沙箱内部失败：任务照常受理，属于正常分支，不扣账号分
                     self.pool.on_success(acc["id"])
+                    self._finish_image(uid, 502, t_submit, "上游 %s" % state)
+                    finished = True
                     return "retry", "image_task_failed: %s" % (t.get("error") or state)
+            self._finish_image(uid, 504, t_submit, "本地等待超时")
+            finished = True
             return "retry", "timeout: 超过 %ss 未完成" % self.config.get("image_timeout")
         except Exception as e:
             traceback.print_exc()
+            self._finish_image(uid, 500, t_submit, "异常 %s" % type(e).__name__)
+            finished = True
             return "retry", "exception: %s" % e
+        finally:
+            # 无论哪条路退出，窗口都要收口，否则同账号后面的任务永远等不到结算
+            self.meter.end(win, uid)
+            if uid and not finished:
+                # 提交成功但没走到终态（进程中断/异常）：点数照量，状态留 0 表示未知
+                try:
+                    self.store.x("UPDATE usage SET detail=detail||? WHERE id=?", ("；结果未知", uid))
+                except Exception:
+                    pass
+
+    def _log_image(self, acc, row):
+        """提交成功就落一条 usage：上游按次扣额度，重试也要各记一条。"""
+        try:
+            w, h = image_cap.parse_dims(row["size"] or "1024")
+            prompt = (row["prompt"] or "").strip().replace("\n", " ")
+            if len(prompt) > 60:
+                prompt = prompt[:60] + "…"
+            # detail 带任务号：补记脚本与页面都靠它把 usage 与 tasks 对上
+            detail = "[%s] %s" % (row["id"], prompt)
+            cur = self.store.conn().execute(
+                "INSERT INTO usage(at,iso,model,slot,account_id,prompt_tokens,"
+                "completion_tokens,total_tokens,ms,stream,status,kind,detail)"
+                " VALUES(?,?,?,?,?,0,0,0,0,0,0,'image',?)",
+                (now(), iso(), row["model"] or "marvis-image", "%dx%d" % (w, h),
+                 acc["id"], detail))
+            return cur.lastrowid
+        except Exception:
+            traceback.print_exc()
+            return None
+
+    def _finish_image(self, uid, status, t_submit, note=""):
+        """补写这条尝试的终态。点数由 imgmeter 在钱包入账后回填。"""
+        if not uid:
+            return
+        ms = int((time.time() - t_submit) * 1000) if t_submit else 0
+        try:
+            detail = ("；" + note) if note else ""
+            self.store.x("UPDATE usage SET status=?, ms=?, detail=detail||? WHERE id=?",
+                         (int(status), ms, detail, int(uid)))
+        except Exception:
+            traceback.print_exc()
 
     def _save(self, task_id, acc, conv_id, art):
         url = image_cap.artifact_url(art)

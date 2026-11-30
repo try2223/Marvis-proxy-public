@@ -1,22 +1,19 @@
 /* ============================================================
    pages/keys.js —— 客户端密钥
-   给 /v1/* 用的 key。明文只在创建那一刻出现一次。
+   给 /v1/* 用的 key。卡片上只显示掩码，全文只在新建那一次的弹窗里出现；
+   之后要拿全文只能按「复制」。
    ============================================================ */
 
 import {
   api, h, esc, fmtInt, fmtTime, fmtAgo, ledTag, toast, toastError,
-  openModal, closeModal, countUp,
+  openModal, closeModal, countUp, copyText,
 } from '../core.js';
 
 export default {
-  sub: '客户端访问 /v1/* 要带的 key。库里存的是哈希，明文只在新建时显示一次。',
+  sub: '客户端访问 /v1/* 要带的 key。全文只在新建时显示一次，之后按「复制」取。',
 
   async render() {
     const root = h(`<div class="stack"></div>`);
-
-    const noteInput = h(`<input class="input" placeholder="给谁用的，比如「笔记本 · Cursor」">`);
-
-    const createBtn = h(`<button class="btn btn-primary" type="button">新建 key</button>`);
 
     const strip = h(`<div class="strip">
       <div class="readout"><span class="readout-label">已启用</span>
@@ -31,6 +28,13 @@ export default {
     </div>`);
 
     const tableWrap = h(`<div class="tbl-wrap"></div>`);
+
+    const newBtn = h(`<button class="btn btn-sm btn-primary" type="button">新建 key</button>`);
+    const head = h(`<div class="shead">
+      <span class="shead-label">密钥</span><span class="shead-rule"></span>
+      <span class="shead-meta" id="keys-meta">—</span>
+    </div>`);
+    head.appendChild(newBtn);
 
     async function reload() {
       const data = await api.get('/admin/keys');
@@ -54,27 +58,33 @@ export default {
         ? `最多的一把用了 ${fmtInt(topKey.uses)} 次`
         : '还没有调用记录';
       notes[2].textContent = last ? '按最后一次调用算' : '从未被使用过';
+      const meta = root.querySelector('#keys-meta');
+      if (meta) meta.textContent = keys.length ? `${keys.length} 把 · ${enabled} 把启用` : '还没有';
 
       if (!keys.length) {
         tableWrap.innerHTML = `<div class="empty">
           <div class="empty-title">一把 key 都没有</div>
           <div class="empty-text">客户端访问 <code>/v1/*</code> 需要 <code>X-API-Key</code> 或
-            <code>Authorization: Bearer …</code>。建一把，填上备注，别丢。</div>
+            <code>Authorization: Bearer …</code>。点右上角「新建 key」，起个名字就能用。</div>
         </div>`;
         return;
       }
 
       tableWrap.innerHTML = `
-        <table class="tbl">
+        <table class="tbl is-keys">
           <thead><tr>
-            <th>前缀</th><th>备注</th><th>状态</th>
+            <th>名字</th><th>KEY</th><th>备注</th><th>状态</th>
             <th class="r">调用次数</th><th>创建于</th><th>最近使用</th><th class="r">操作</th>
           </tr></thead>
           <tbody>
             ${keys.map((k) => `
               <tr data-id="${esc(k.id)}">
-                <td class="nowrap mono cell-strong">${esc(k.prefix || k.id)}</td>
-                <td><div class="cell-note">${esc(k.note || '—')}</div></td>
+                <td class="cell-strong">${esc(k.name || k.note || '（没名字）')}</td>
+                <td class="nowrap">
+                  <span class="mono key-mask" title="${k.has_plain ? '全文不显示，按复制取' : '这把 key 没存明文，复制不出来'}">${esc(k.key_masked || k.prefix || k.id)}</span>
+                  <button class="btn btn-xs btn-ghost" data-act="copy"${k.has_plain ? '' : ' disabled title="老 key 没存明文，删掉重建一把"'}>复制</button>
+                </td>
+                <td><div class="cell-note">${esc(k.remark || '—')}</div></td>
                 <td>${ledTag(k.enabled ? '启用' : '停用', k.enabled ? 'ok' : 'idle')}</td>
                 <td class="r">${esc(fmtInt(k.uses || 0))}</td>
                 <td class="nowrap cell-mute">${esc(fmtTime(k.created))}</td>
@@ -90,43 +100,89 @@ export default {
         </table>`;
     }
 
-    createBtn.addEventListener('click', async () => {
-      const note = noteInput.value.trim();
-      createBtn.disabled = true;
-      createBtn.textContent = '创建中…';
-      try {
-        const r = await api.post('/admin/keys', { note });
-        const body = h(`<div class="stack" style="gap:12px">
-          <div class="notice is-warn">
-            <strong>明文只显示这一次。</strong>关掉就再也拿不回来了，库里只存哈希。
+    /** 建完之后的那一屏：全文只在这里出现一次，带复制。 */
+    function showCreated(r) {
+      const body = h(`<div class="stack" style="gap:12px">
+        <div class="notice is-warn">
+          <strong>全文只显示这一次。</strong>关掉就不会再整段展示，之后卡片上只有掩码，要拿全文请按「复制」。
+        </div>
+        <div class="copybox" id="k-plain"><code>${esc(r.key)}</code><button type="button">复制</button></div>
+        <p class="field-hint">${esc(r.hint || '')}</p>
+        <div>
+          <p class="field-hint" style="margin-bottom:6px">客户端用法，二选一：</p>
+          <div class="codeblock">
+            <code>X-API-Key: ${esc(r.key)}</code>
+            <code>Authorization: Bearer ${esc(r.key)}</code>
           </div>
-          <div class="copybox" id="k-plain"><code>${esc(r.key)}</code><button type="button">复制</button></div>
-          <p class="field-hint">${esc(r.hint || '')}</p>
-          <div>
-            <p class="field-hint" style="margin-bottom:6px">客户端用法，二选一：</p>
-            <div class="codeblock">
-              <code>X-API-Key: ${esc(r.key)}</code>
-              <code>Authorization: Bearer ${esc(r.key)}</code>
-            </div>
-          </div>
-        </div>`);
-        body.querySelector('#k-plain button').addEventListener('click', () => {
-          import('../core.js').then((m) => m.copyText(r.key, 'key'));
-        });
-        openModal({
-          title: 'key 已创建',
-          body,
-          actions: [{ label: '我存好了', kind: 'btn-primary', onClick: () => closeModal() }],
-        });
-        noteInput.value = '';
-        await reload();
-      } catch (e) {
-        toastError(e);
-      } finally {
-        createBtn.disabled = false;
-        createBtn.textContent = '新建 key';
-      }
-    });
+        </div>
+      </div>`);
+      body.querySelector('#k-plain button').addEventListener('click', () => copyText(r.key, 'key'));
+      openModal({
+        title: `key 已创建${r.name ? '：' + r.name : ''}`,
+        body,
+        actions: [
+          { label: '复制并关闭', kind: 'btn-primary', onClick: () => { copyText(r.key, 'key'); closeModal(); } },
+          { label: '我存好了', kind: 'btn-ghost', onClick: () => closeModal() },
+        ],
+      });
+    }
+
+    async function openCreate() {
+      const nameInput = h(`<input class="input" id="k-name" maxlength="60" placeholder="比如「笔记本 · Cursor」">`);
+      const remarkInput = h(`<input class="input" id="k-remark" maxlength="200" placeholder="可留空，比如「给哪台机器用、什么时候到期」">`);
+      const errEl = h(`<p class="field-hint" style="color:var(--vermilion);display:none">名字得填一个，方便以后认出是哪把。</p>`);
+      const body = h(`<div class="stack" style="gap:12px">
+        <div class="field">
+          <label class="field-label" for="k-name">名字</label>
+          <div id="k-name-slot"></div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="k-remark">备注</label>
+          <div id="k-remark-slot"></div>
+        </div>
+      </div>`);
+      body.querySelector('#k-name-slot').appendChild(nameInput);
+      body.querySelector('#k-remark-slot').appendChild(remarkInput);
+      body.appendChild(errEl);
+
+      const submit = async (btn) => {
+        const name = nameInput.value.trim();
+        if (!name) {
+          errEl.style.display = '';
+          nameInput.focus();
+          return;
+        }
+        errEl.style.display = 'none';
+        btn.disabled = true;
+        const old = btn.textContent;
+        btn.textContent = '创建中…';
+        try {
+          const r = await api.post('/admin/keys', { name, remark: remarkInput.value.trim() });
+          closeModal();
+          showCreated(r);
+          await reload();
+        } catch (e) {
+          toastError(e);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = old;
+        }
+      };
+
+      openModal({
+        title: '新建 key',
+        body,
+        actions: [
+          { label: '创建', kind: 'btn-primary', onClick: (btn) => submit(btn) },
+          { label: '取消', kind: 'btn-ghost', onClick: () => closeModal() },
+        ],
+      });
+      nameInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') submit(document.querySelector('#modal-foot .btn-primary'));
+      });
+    }
+
+    newBtn.addEventListener('click', openCreate);
 
     tableWrap.addEventListener('click', async (e) => {
       const btn = e.target.closest('button[data-act]');
@@ -134,6 +190,15 @@ export default {
       const tr = btn.closest('tr');
       const id = tr.dataset.id;
       const act = btn.dataset.act;
+      if (act === 'copy') {
+        try {
+          const r = await api.post(`/admin/keys/${id}/reveal`);
+          copyText(r.key, 'key');
+        } catch (err) {
+          toastError(err);
+        }
+        return;
+      }
       const label = btn.textContent;
       btn.disabled = true;
       try {
@@ -156,27 +221,7 @@ export default {
     });
 
     root.appendChild(strip);
-    root.appendChild(h(`<div class="shead">
-      <span class="shead-label">新建</span><span class="shead-rule"></span>
-    </div>`));
-    root.appendChild(h(`<div class="well" style="padding:16px">
-      <div class="form-row">
-        <div class="field grow">
-          <label class="field-label" for="k-note">备注</label>
-          <div id="k-note-slot"></div>
-        </div>
-        <div id="k-btn-slot"></div>
-      </div>
-      <p class="field-hint" style="margin-top:10px">
-        库里只保存哈希，<code>prefix</code> 是前 12 位，用于界面上区分。
-        停用比删除安全：客户端立刻被拒，但你还能改回来。
-      </p>
-    </div>`));
-    root.querySelector('#k-note-slot').appendChild(noteInput);
-    root.querySelector('#k-btn-slot').appendChild(createBtn);
-    root.appendChild(h(`<div class="shead">
-      <span class="shead-label">已有 key</span><span class="shead-rule"></span>
-    </div>`));
+    root.appendChild(head);
     root.appendChild(tableWrap);
 
     await reload();

@@ -117,17 +117,37 @@ def _normalize(info, fallback_openid=""):
     }
 
 
-def exchange(code, state="", guid="", login_type="QC", timeout=30):
-    """用 code 换凭证。成功 {"ok":True,"info":{...},"status":302}；失败带上游 code/msg。"""
+def exchange(code, state="", guid="", login_type="QC", timeout=30, config=None, ctx=None):
+    """用 code 换凭证。成功 {"ok":True,"info":{...},"status":302}；失败带上游 code/msg。
+
+    config/ctx 给定时，兑换请求会带上与对话链路同一套设备头（MarvisExt / Login-Type / X-Device-GUID）。
+    原因：上游很可能在**登录时**就把 token 绑到当时的设备上下文上。早先这里只发 Ual-Access-Guid，
+    等于告诉上游「这个 token 没有设备」，之后所有带票的对话请求都被判 403/4100404，
+    而钱包/公告这类不校验设备的接口仍然 200 —— 与实测现象一致。
+    """
     q = {"login_type": login_type, "code": code}
     if state:
         q["state"] = state
     url = BASE + OAUTH_PATH + "?" + urllib.parse.urlencode(q)
-    req = urllib.request.Request(url, headers={
+    hdr = {
         "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         "User-Agent": BROWSER_UA,
         "Ual-Access-Guid": str(guid or ""),
-    })
+    }
+    if config is not None:
+        try:
+            from cap import device as device_cap
+            lt = str(config.get("marvis_login_type") or 6)
+            hdr["Ual-Access-Guid"] = str(guid or "")
+            hdr["X-Device-GUID"] = str(guid or "")
+            hdr["Ual-Access-Login-Type"] = lt
+            hdr["Marvis-Protocol-Version"] = str(config.get("marvis_protocol_version") or 1000)
+            hdr["Ual-Access-Requestid"] = "%s" % __import__("uuid").uuid4()
+            hdr["Ual-Access-MarvisExt"] = device_cap.marvis_ext(
+                guid or "", config=config, qimei=None, login_type=lt)
+        except Exception:
+            pass
+    req = urllib.request.Request(url, headers=hdr)
     op = urllib.request.build_opener(_NoRedirect)
     try:
         with op.open(req, timeout=timeout) as r:

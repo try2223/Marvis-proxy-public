@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS accounts (
   created_at    REAL DEFAULT 0,
   refreshed_at  REAL DEFAULT 0,
   expires_in    INTEGER DEFAULT 0,          -- 上游给的秒数，仅展示
-  note          TEXT DEFAULT ''
+  note          TEXT DEFAULT '',
+  qimei36       TEXT DEFAULT ''            -- 账号级设备指纹；空=用 config 里的全局值
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -62,7 +63,21 @@ CREATE TABLE IF NOT EXISTS usage (
   stream            INTEGER DEFAULT 0,
   status            INTEGER DEFAULT 200,
   kind              TEXT DEFAULT 'chat',
-  reasoning_tokens  INTEGER DEFAULT 0
+  reasoning_tokens  INTEGER DEFAULT 0,
+  -- 上游真正跑的模型（取自响应头 Marvis-Actual-Model）。
+  -- model 是客户端传进来的名字，可能是 claude-*、main-auto 这类壳子，不能用来算钱。
+  actual_model      TEXT DEFAULT '',
+  -- 命中前缀缓存的输入 token 数（上游 usage.prompt_tokens_details.cache_read_tokens，
+  -- 含在 prompt_tokens 里）。缓存命中单价便宜两个数量级，算钱必须分开。
+  cache_tokens      INTEGER DEFAULT 0,
+  -- 首 token 时间（毫秒，从请求发出算）。输出速度要按「首 token 之后」的时长算，
+  -- 否则排队/排队重试的时间也会被算进生成耗时，速度会被低估 —— 见 docs/07-控制台与前端.md。
+  ttft_ms           INTEGER DEFAULT 0,
+  -- 生图任务花的额度点。上游生图接口不回 token/费用，只能拿钱包 used_tokens 差值量
+  -- （见 core/imgmeter.py）。对话任务这一列恒为 NULL，费用按 token 公式现算。
+  points            REAL DEFAULT NULL,
+  -- 补充说明：生图行放提示词摘要与点位口径（钱包差值 / 窗口均摊），异常行放原因。
+  detail            TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_usage_at ON usage(at);
 
@@ -112,18 +127,28 @@ class Store(object):
     def _migrate(self):
         """老库补列：sqlite 没有 ADD COLUMN IF NOT EXISTS，只能先查再 ALTER。"""
         want = {
-            "usage": [("reasoning_tokens", "INTEGER DEFAULT 0")],
+            "usage": [("reasoning_tokens", "INTEGER DEFAULT 0"),
+                      ("actual_model", "TEXT DEFAULT ''"),
+                      ("cache_tokens", "INTEGER DEFAULT 0"),
+                      ("ttft_ms", "INTEGER DEFAULT 0"),
+                      ("points", "REAL DEFAULT NULL"),
+                      ("detail", "TEXT DEFAULT ''")],
             "tasks": [("retries", "INTEGER DEFAULT 0"), ("error_kind", "TEXT DEFAULT ''")],
             "client_keys": [("prefix", "TEXT DEFAULT ''"), ("last_used_at", "REAL DEFAULT 0"),
                             ("uses", "INTEGER DEFAULT 0"),
                             # 'user' 普通人建的；'wire' 一键接入自动发的那把（见 api/keys.py）。
                             # 老库存量行的 kind 是空串，一律按 user 处理。
                             ("kind", "TEXT DEFAULT 'user'"),
-                            # 只有 kind='wire' 才存明文：这把钥匙每次接线都要写进配置
-                            # 文件，而用户看不到它，所以没法「只显示一次」。普通 key
-                            # 这一列永远是空串，仍然只有 sha256。
-                            ("plain", "TEXT DEFAULT ''")],
+                            # 现在两种 key 都存明文：wire 那把每次接线都要写进配置；
+                            # 用户建的 key 也存一份，是为了「之后还能复制」（2026-12-01
+                            # 起界面要求卡片上带复制按钮，只有 sha256 时复制不出来）。
+                            # 只在本机 SQLite 里，面板仍只在创建那一次展示全文。
+                            ("plain", "TEXT DEFAULT ''"),
+                            # 备注（note 当「名字」用，这一列是补充说明）。
+                            ("remark", "TEXT DEFAULT ''")],
             "sanitize_plan": [("rule_ver", "REAL DEFAULT 0")],
+            # 一号一设备指纹：空串表示沿用 config.marvis_qimei36 的全局值
+            "accounts": [("qimei36", "TEXT DEFAULT ''")],
         }
         for table, cols in want.items():
             try:

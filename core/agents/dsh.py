@@ -23,12 +23,13 @@ DSH 有两个互不相干的缝，我们只能动其中一个：
 from __future__ import annotations
 
 import os
+import re
 import time
 from pathlib import Path
 
 from .atomic import newline_of, to_newline
 from .base import Adapter, Entry
-from .yamlutil import block_indent, cred_drop, cred_get, cred_set, inline_value
+from .yamlutil import cred_drop, cred_get, cred_set, inline_value
 from .yamldoc import YMap, YScalar, YamlDoc
 
 
@@ -44,6 +45,43 @@ def _mtime(path):
         return path.stat().st_mtime
     except OSError:
         return 0
+
+
+#: 模型清单里 `- id: xxx` 的行。只用它判断「这条路由里已经有哪几个模型」。
+_ID_LINE = re.compile(r"^\s*-\s*id:\s*(\S+)\s*$", re.M)
+
+
+def _norm_base(url):
+    """比 baseURL 时统一去掉尾斜杠：``/v1`` 和 ``/v1/`` 是同一个网关。"""
+    return (url or "").strip().rstrip("/")
+
+
+def _reuse_key(doc, base, model_ids):
+    """已有的路由里，找一个「指向同一网关、且已经包含我们要写的全部模型」的。
+
+    用户可能早就手配过一条（例如叫 ``marvisproxy``，走同一个 127.0.0.1:8088）。
+    我们再补一条 ``marvis-proxy`` 只会让模型选择器里出现两组一模一样的模型：
+    点「一键配置」看不出任何变化，还以为没生效。这种情况直接复用他们那条，
+    只把 ``agent-default-model`` 指过去，不再新增重复条目。
+    """
+    want = {m for m in model_ids if m}
+    if not want:
+        return None
+    parent = (LLM, "config", "providers")
+    picked = []
+    for key in doc.keys(parent):
+        if key == ROUTE:
+            continue
+        if _norm_base(doc.scalar(parent + (key, "baseURL"))) != _norm_base(base):
+            continue
+        text = "\n".join(doc.text_of(parent + (key, "models")))
+        have = {m.strip("\"'") for m in _ID_LINE.findall(text)}
+        if want.issubset(have):
+            picked.append(key)
+    if not picked:
+        return None
+    current = doc.scalar((DEFAULT, "config", "provider"))
+    return current if current in picked else picked[0]
 
 
 def _when(stamp):
@@ -77,7 +115,8 @@ class DshAdapter(Adapter):
     agent_id = "dsh"
     display_name = "DeepSeek Harness"
     files = (PATCH, CREDENTIALS)
-    needs_restart = False
+    # cordis patch 是 DSH 启动时读的：改完不重启，跑着的会话还用老的 provider/model。
+    needs_restart = True
     shadows_env_keys = (KEY_REF,)
 
     # ---- 环境 -----------------------------------------------------------
@@ -194,12 +233,35 @@ class DshAdapter(Adapter):
 
         route = (LLM, "config", "providers", ROUTE)
         present = doc.node(route) is not None
+        # 用户已经手配过一条等价路由时，不要再加一条重复的（复用它）。
+        # render() 要按同一个判断写，所以这里先算好存起来。
+        model_ids = [model]
+        base = self.gateway_url + "/v1"
+        if self.facts is not None:
+            for m in self.facts.models:
+                if m.id not in model_ids:
+                    model_ids.append(m.id)
+            base = self.facts.openai_url
+        reuse = _reuse_key(doc, base, model_ids)
+        self._route_key = reuse or ROUTE
+        self._reuse_note = (
+            "路由复用了你已有的 %s（%s，已含全部 %d 个模型），没有再新增一条重复的 marvis-proxy"
+            % (reuse, _norm_base(base), len(model_ids))
+        ) if reuse else None
+        value = None
+        if present:
+            # text_of 只按「键所在列」去缩进第一行，子行是按值列（键 + 2）去的，
+            # 所以这里统一还原成文件的绝对缩进再存。回滚时才能原样拼回去。
+            raw = doc.text_of(route)
+            col = doc.node(route).indent
+            value = [raw[0]] + [(" " * col + ln) if ln.strip() else "" for ln in raw[1:]]
         entries.append(Entry(file=str(patch), path=list(route), present=present,
-                             value=doc.text_of(route) if present else None,
-                             kind="yaml-block"))
+                             value=value, kind="yaml-block"))
         for key in MODEL_KEYS:
-            found = doc.scalar((DEFAULT, key))
-            entries.append(Entry(file=str(patch), path=[DEFAULT_ID, key],
+            # 这三个键在条目的 config: 下面（DSH 的插件 schema 就是 {provider, model,
+            # reasoningEffort}）。早年这里记的是条目顶层，还原时对不上真实文件。
+            found = doc.scalar((DEFAULT, "config", key))
+            entries.append(Entry(file=str(patch), path=[DEFAULT, "config", key],
                                  present=found is not None, value=found, kind="yaml"))
         for section in ((LLM,), (LLM, "config"), (LLM, "config", "providers"), (DEFAULT,)):
             entries.append(Entry(
@@ -242,7 +304,7 @@ class DshAdapter(Adapter):
         if path.name == SETTINGS:
             # settings 层只放用户可改的那一项，不重复整个路由表。
             doc.ensure_block((DEFAULT,))
-            doc.put((DEFAULT, "provider"), ROUTE)
+            doc.put((DEFAULT, "provider"), getattr(self, "_route_key", ROUTE))
             doc.put((DEFAULT, "model"), model_id)
             if effort:
                 doc.put((DEFAULT, "reasoningEffort"), effort)
@@ -250,14 +312,41 @@ class DshAdapter(Adapter):
 
         # 路由表在 llm-pi-ai.config.providers；ensure_block 会把行内 `providers: {}`
         # 展开成真正的段，否则追加的子行会挂在这一行后面。
-        doc.ensure_block((LLM, "config", "providers"))
-        doc.insert((LLM, "config", "providers"),
-                   _route_block(model_id, effort or DEFAULT_EFFORT, base, display, target))
+        # 全部模型都写进去，选中的那个排第一（它同时是 agent-default-model）。
+        catalog = []
+        if facts is not None:
+            catalog.append((target, model_id, target.display if target else model_id))
+            catalog += [(m, m.id, m.display) for m in facts.models if m.id != model_id]
+        provider = getattr(self, "_route_key", ROUTE)
+        if provider == ROUTE:
+            doc.ensure_block((LLM, "config", "providers"))
+            doc.insert((LLM, "config", "providers"),
+                       _route_block(model_id, effort or DEFAULT_EFFORT, base, display, target,
+                                    catalog))
+        elif doc.node((LLM, "config", "providers", ROUTE)) is not None:
+            # 以前我们加过一条重复的，现在改用用户自己那条：把它清掉，
+            # 模型选择器里才不会出现两组一模一样的模型。
+            doc.delete_block((LLM, "config", "providers", ROUTE))
+        if doc.node((DEFAULT,)) is None:
+            # 新 profile 里可能根本没有这条 patch：补一个只有 config 的条目。
+            # （ensure_block 在「根是列表 + 路径带 id」时只会追加一个新的 `- id:`，
+            #  拿它建子段会把文件写重，所以这里自己拼。）
+            body = [line.rstrip("\r\n") for line in doc.lines]
+            while body and not body[-1].strip():
+                body.pop()
+            # 别在中间插空行：回滚删掉这一块后，空行会留下来，字节就对不上原文件。
+            body += ["- id: " + DEFAULT_ID, "  config:"]
+            doc = YamlDoc.parse("\n".join(body) + newline, newline)
         doc.ensure_block((DEFAULT,))
-        doc.put((DEFAULT, "provider"), ROUTE)
-        doc.put((DEFAULT, "model"), model_id)
+        doc.ensure_block((DEFAULT, "config"))
+        # 旧版本把这三个键写在条目顶层，DSH 的插件只读 config: 下的，等于白写。
+        # 顺手把这些残留清掉，免得两份值打架时看不出哪份生效。
+        for key in MODEL_KEYS:
+            doc.delete((DEFAULT, key))
+        doc.put((DEFAULT, "config", "provider"), provider)
+        doc.put((DEFAULT, "config", "model"), model_id)
         if effort:
-            doc.put((DEFAULT, "reasoningEffort"), effort)
+            doc.put((DEFAULT, "config", "reasoningEffort"), effort)
         return to_newline(doc.render(), newline)
 
     def unrender(self, path, text, newline, entries):
@@ -276,30 +365,25 @@ class DshAdapter(Adapter):
                 doc.set(tuple(entry.path), str(entry.value))
             return to_newline(doc.render(), newline)
 
+        # 整块还原放最后：它是直接往 doc.lines 里拼的，拼完解析出来的行号就作废了，
+        # 之后再 delete/set 会按旧行号删错行。
+        blocks = []
         for entry in own:
-            key = tuple(entry.path)
             if entry.kind == "yaml-block":
-                if entry.present:
-                    # 用户本来就有同名路由：删掉我们的，把他们的字节原样放回。
-                    if doc.node(key) is not None:
-                        doc.delete_block(key)
-                    doc.graft((LLM, "config", "providers"), entry.value or [],
-                              block_indent(entry.value))
-                else:
-                    doc.delete_block(key)
+                blocks.append(entry)
                 continue
             if entry.kind != "yaml" or not entry.present:
                 continue
-            doc.set(key, str(entry.value))
+            doc.set(tuple(entry.path), str(entry.value))
 
         if doc.node((DEFAULT,)) is not None:
             for key in MODEL_KEYS:
                 marked = next((e for e in own
-                               if list(e.path) == [DEFAULT_ID, key]), None)
+                               if list(e.path) == [DEFAULT, "config", key]), None)
                 if marked is not None and not marked.present:
-                    doc.delete((DEFAULT, key))
+                    doc.delete((DEFAULT, "config", key))
             section = next((e for e in own if e.kind == "yaml-section"
-                            and list(e.path) == [DEFAULT_ID]), None)
+                            and list(e.path) == [DEFAULT]), None)
             if section is not None and not section.present:
                 doc.delete_block((DEFAULT,))
 
@@ -327,6 +411,15 @@ class DshAdapter(Adapter):
             doc.delete_block(section)
             if section == (LLM,):
                 break
+        for entry in blocks:
+            key = tuple(entry.path)
+            if entry.present:
+                # 用户本来就有同名路由：删掉我们的，把他们的字节原样放回。
+                if doc.node(key) is not None:
+                    doc.delete_block(key)
+                _graft_block(doc, (LLM, "config", "providers"), entry.value or [])
+            else:
+                doc.delete_block(key)
         return to_newline(doc.render(), newline)
 
     @staticmethod
@@ -336,18 +429,34 @@ class DshAdapter(Adapter):
         except OSError:
             return ""
 
-def _entry_block(model_id):
-    """空 patch 文件里要补的那一整条 ``- id: llm-pi-ai`` 插件条目。"""
-    return "\n".join([
-        "- id: %s" % LLM_ID,
-        "  config:",
-        "    providers:",
-    ])
+def _graft_block(doc, parent, value):
+    """把 ``text_of`` 取出来的整段源码塞回 ``parent`` 末尾。
+
+    不用 ``YamlDoc.graft``：它是给「一行 key + 内联值」准备的，前缀会和第一个子行
+    粘在一起（``marvis-proxy:      displayName: ...``），整段块用不了。这里直接往
+    ``doc.lines`` 里拼：首行按父容器的子缩进，其余行恢复成文件里的绝对缩进。
+    """
+    value = [ln for ln in value]
+    if not value:
+        return
+    # 第一行不知道父容器的子缩进（新建的 providers: 可能没有兄弟可参考），按父容器算；
+    # 其余行已经是文件的绝对缩进（见 plan()）。
+    indent = doc.child_indent(parent)
+    lines = [" " * indent + value[0].strip()]
+    lines += [raw if raw.strip() else "" for raw in value[1:]]
+    pos = doc.end_of(parent)
+    doc.lines[pos:pos] = [ln + doc.newline for ln in lines]
 
 
-def _route_block(model, effort, base, display, target):
-    """``marvis-proxy:`` 路由，缩进相对 ``llm-pi-ai.config.providers``。"""
-    context = (target.context_window if target else 0) or FALLBACK_CONTEXT
+def _route_block(model, effort, base, display, target, models=None):
+    """``marvis-proxy:`` 路由，缩进相对 ``llm-pi-ai.config.providers``。
+
+    ``models`` 是 ``[(Model, id, 显示名), ...]``，第一条必须是被选中的默认模型。
+    清单里其余模型也一并写上：DSH 的模型选择器于是能看到网关的全部模型，而不是
+    只有这次点下去的那一个。
+    """
+    if not models:
+        models = [(target, model, (target.display if target else model))]
     lines = [
         "%s:" % ROUTE,
         "  displayName: %s" % display,
@@ -358,18 +467,36 @@ def _route_block(model, effort, base, display, target):
         "    thinkingFormat: openai",
         "    supportsReasoningEffort: true",
         "  models:",
-        "    - id: %s" % model,
-        "      name: %s" % (target.display if target else model),
-        "      contextWindow: %d" % context,
-        # maxTokens 故意不写：pi-ai 只在模型条目显式给了上限时才限流，继承默认值
-        # 会悄悄截断长回答。
-        "      reasoningEfforts:",
-        '        off: ""',
-        "        minimal: minimal",
-        "        low: low",
-        "        medium: medium",
-        "        high: high",
-        "        xhigh: xhigh",
-        "        max: max",
     ]
+    seen = set()
+    for item, mid, label in models:
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        context = (item.context_window if item else 0) or FALLBACK_CONTEXT
+        caps = (item.caps if item else {}) or {}
+        inputs = [k for k in ("text", "image", "audio", "video") if caps.get(k)]
+        lines += [
+            "    - id: %s" % mid,
+            "      name: %s" % (label or mid),
+            "      contextWindow: %d" % context,
+            # maxTokens 故意不写：pi-ai 只在模型条目显式给了上限时才限流，继承默认值
+            # 会悄悄截断长回答。
+        ]
+        if inputs:
+            lines.append("      input:")
+            lines += ["        - %s" % k for k in inputs]
+        # 不支持思考的模型（hy3、两个视觉模型）别给档位表 —— 给了等于承诺一个
+        # 上游会忽略的开关。cap 缺失时按支持处理，保持老行为。
+        if caps.get("reasoning", True):
+            lines += [
+                "      reasoningEfforts:",
+                '        off: ""',
+                "        minimal: minimal",
+                "        low: low",
+                "        medium: medium",
+                "        high: high",
+                "        xhigh: xhigh",
+                "        max: max",
+            ]
     return "\n".join(lines) + "\n"

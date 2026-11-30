@@ -178,6 +178,11 @@ class Adapter:
         res.warnings.extend(self.extra_warnings())
 
         entries = self.plan(model, effort)
+        # plan() 里可能发现「用户已经有等价配置」之类的事，记在实例上；这里统一
+        # 并进结果的警告，界面和命令行都能看到，不用各自去问适配器。
+        note = getattr(self, "_reuse_note", None)
+        if note and note not in res.warnings:
+            res.warnings.append(note)
         own_files = [e for e in entries if e.path == ["*"]]
         entries = [e for e in entries if e.path != ["*"]]
         by_file: dict[str, list[Entry]] = {}

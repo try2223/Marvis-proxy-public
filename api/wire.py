@@ -17,7 +17,6 @@
 
 import json
 import os
-import time
 
 from core.agents import (
     CLAUDE_CODE,
@@ -25,7 +24,6 @@ from core.agents import (
     DSH,
     ZCODE,
     build,
-    build_all,
     names as agent_names,
     paths,
 )
@@ -268,7 +266,8 @@ def agents(ctx, home=None):
             info["warnings"] = ["读取当前配置失败：%s" % exc]
         info["state"] = _state_of(info, gateway)
         out.append(info)
-    return {"ok": True, "home": str(root), "gateway": gateway, "agents": out}
+    return {"ok": True, "home": str(root), "gateway": gateway,
+            "model_count": len(facts_from_ctx(ctx).models), "agents": out}
 
 
 def _state_of(info, gateway):
@@ -450,9 +449,38 @@ def observe(ctx, body=None):
 
 
 
-def apply_model(ctx, model, effort=None, agent_ids=None, home=None, force=False, key=None,
+DEFAULT_EFFORT = "high"
+
+
+def default_model(ctx, facts):
+    """不指定模型时写哪个：config.json:wire_model > models.json 第一条 alias。
+
+    显式配了却不认识，宁可报错也不静默换一个——写错了配置比不写更麻烦。
+    """
+    cfg = ctx.get("config") or {}
+    want = str(cfg.get("wire_model") or "").strip()
+    if want:
+        hit = facts.find(want)
+        if hit is None:
+            raise WireError(
+                "config.json 里的 wire_model = %r 不存在；可选：%s"
+                % (want, ", ".join(m.id for m in facts.models)),
+                code="unknown_model",
+            )
+        return hit
+    if not facts.models:
+        raise WireError("没有可用模型：models.json 的 aliases 是空的", code="no_models")
+    return facts.models[0]
+
+
+def apply_model(ctx, model=None, effort=None, agent_ids=None, home=None, force=False, key=None,
                 profile=None):
-    """把选中的 agent 全部切到 `model`，写到本网关。
+    """把这几个 agent 的配置一次配全，写到本网关。
+
+    不传 ``model`` 就用默认模型（见 :func:`default_model`），不传 ``effort`` 就用
+    ``DEFAULT_EFFORT``——界面上的「一键配置」不带参数，配的是「全部模型清单 + 能力 +
+    思考强度」，这些本来就在各适配器里一次性写全（codex 整份 catalog、zcode 全部
+    personalModelIds、claude-code 三档与上下文/输出上限、dsh 的 provider models）。
 
     ``profile`` 只对 DSH 有意义：一台机器上常有 ``desktop`` 和 ``web`` 两份 profile，
     不指定时适配器会按环境变量推断，推断不出来就报错而不是猜。
@@ -464,12 +492,13 @@ def apply_model(ctx, model, effort=None, agent_ids=None, home=None, force=False,
         raise WireError("未知 agent：%s；可选：%s" % (", ".join(unknown), ", ".join(agent_names())),
                         code="unknown_agent")
     facts = facts_from_ctx(ctx)
-    target = facts.find(model)
+    target = facts.find(model) if model else default_model(ctx, facts)
     if target is None:
         raise WireError(
             "不存在模型 %r；可选：%s" % (model, ", ".join(m.id for m in facts.models)),
             code="unknown_model",
         )
+    effort = str(effort).strip() if effort else DEFAULT_EFFORT
     results, skipped = [], []
     for agent_id in agent_names():
         if targets and agent_id not in targets:
@@ -486,7 +515,13 @@ def apply_model(ctx, model, effort=None, agent_ids=None, home=None, force=False,
             skipped.append(agent_id)
             continue
         try:
-            results.append(_result_dict(adapter.apply(target.id, effort, force=force)))
+            res = adapter.apply(target.id, effort, force=force)
+            # 适配器在 plan() 里发现「已有等价路由、直接复用」时会把说明放这儿：
+            # 让用户知道为什么这次改动里没有新增 marvis-proxy 那条。
+            note = getattr(adapter, "_reuse_note", None)
+            if note and note not in res.warnings:
+                res.warnings.append(note)
+            results.append(_result_dict(res))
         except Exception as exc:                      # noqa: BLE001 - 一个坏不能拖垮全部
             results.append({"agent": agent_id, "error": _clean(exc),
                             "changed": [], "skipped": [], "warnings": []})
@@ -577,7 +612,8 @@ def handle(ctx, action, body=None):
     """给 serve.py 调：返回 (status_code, payload)。
 
     action: agents / status / models / usage / recent / keys / health / apply / rollback
-    body:   {"model": "...", "effort": "...", "agents": [...], "home": "...",
+    body:   {"model": "可选，省略=默认模型", "effort": "可选，省略=high",
+             "agents": [...], "home": "...",
              "force": false, "key": "...", "days": 7, "by": "day", "limit": 40}
     """
     body = body or {}
@@ -585,10 +621,10 @@ def handle(ctx, action, body=None):
         if action in READ_ACTIONS:
             return 200, READ_ACTIONS[action](ctx, body)
         if action == "apply":
-            if not body.get("model"):
-                raise WireError("缺少 model", code="bad_request")
+            # model / effort 都可以不传：不传就是「一键配置」——默认模型 + 默认强度，
+            # 其余（全部模型清单、能力上限、档位映射）由各适配器一次写全。
             return 200, apply_model(
-                ctx, body["model"], effort=body.get("effort"),
+                ctx, body.get("model"), effort=body.get("effort"),
                 agent_ids=body.get("agents"), home=body.get("home"),
                 force=bool(body.get("force")), key=body.get("key"),
                 profile=body.get("profile"),

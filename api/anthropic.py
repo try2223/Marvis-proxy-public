@@ -13,6 +13,7 @@ import uuid
 
 from api import openai as O
 from cap import chat as chat_cap
+from core import live
 
 STOP_MAP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use",
             "content_filter": "end_turn", None: "end_turn"}
@@ -288,6 +289,9 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
     chars = 0
     t0 = t0 or time.time()
     finished = False
+    live_key = "msg-" + uuid.uuid4().hex[:16]
+    first_ms = None          # 首 token 时间（ms，从 t0 起算）
+    live.begin(live_key, name, acc["id"])
 
     try:
         for kind, data in chat_cap.iter_sse(resp):
@@ -300,7 +304,7 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
             except Exception:
                 continue
             if obj.get("usage"):
-                usage = obj["usage"]
+                usage = obj["usage"]   # 同 openai：只在最后一包给，实时速度按字符估
             for ch in obj.get("choices") or []:
                 d = ch.get("delta") or {}
                 if ch.get("finish_reason"):
@@ -315,12 +319,18 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
                         think_open = True
                     yield ev("content_block_delta", {"type": "content_block_delta", "index": THINK_INDEX,
                                                      "delta": {"type": "thinking_delta", "thinking": rt}})
+                    if first_ms is None:
+                        first_ms = int((time.time() - t0) * 1000)
+                    live.tick_chars(live_key, chars + len(rt), name, acc["id"])
                 text = d.get("content")
                 if text:
                     if think_open:      # 正文开始了，思考块先收尾
                         yield ev("content_block_stop", {"type": "content_block_stop", "index": THINK_INDEX})
                         think_open = False
                     chars += len(text)
+                    if first_ms is None:
+                        first_ms = int((time.time() - t0) * 1000)
+                    live.tick_chars(live_key, chars, name, acc["id"])
                     if not text_open:
                         yield ev("content_block_start", {"type": "content_block_start", "index": text_index,
                                                          "content_block": {"type": "text", "text": ""}})
@@ -388,9 +398,17 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
         finished = True
     finally:
         try:
+            dec = max(0, int((time.time() - t0) * 1000) - first_ms) if first_ms is not None else None
+            live.end(live_key, chars, usage.get("completion_tokens"), name, decode_ms=dec)
+        except Exception:
+            pass
+        try:
             O._record(ctx, "", name, slot, acc,
-                      {"completion_tokens": chars // 2, "total_tokens": chars // 2},
-                      time.time() - t0, True, 200 if finished else 0)
+                      {"completion_tokens": chars // 2, "total_tokens": chars // 2,
+                       "prompt_tokens_details": {"cache_read_tokens": O._cache_tokens(usage)}},
+                      time.time() - t0, True, 200 if finished else 0,
+                      actual_model=(resp.headers.get("Marvis-Actual-Model") or "") if resp else "",
+                      ttft_ms=first_ms or 0)
         except Exception:
             pass
         try:

@@ -63,7 +63,7 @@ def _qimei36(config, ctx):
 
 def marvis_ext(guid, req_scene=1, task_type="user", profile=None,
                config=None, ctx=None, sub_scene=None,
-               bus_info=None, openid="", login_type="6", nonce=None):
+               bus_info=None, openid="", login_type="6", nonce=None, qimei=None):
     """构造 Ual-Access-MarvisExt。紧凑 JSON，不能有空格（上游按原文字符串校验）。
 
     bus_info 给定时（对话链路），uskey 用 Beacon SDK 现算的真票；
@@ -86,14 +86,15 @@ def marvis_ext(guid, req_scene=1, task_type="user", profile=None,
 
     nbytes = int(cfg.get("marvis_uskey_bytes") or CLIENT_USKEY_BYTES)
     ext = {}
-    q36 = _qimei36(cfg, ctx)
+    # 账号级指纹优先；空则回退全局 config.marvis_qimei36 / data/qimei36.txt
+    q36 = (qimei or "").strip() or _qimei36(cfg, ctx)
     if q36:
         ext["qimei36"] = q36
     nonce = str(nonce or uuid.uuid4())
     ticket = ""
     if bus_info and cfg.get("uskey_mint", True):
         ticket = uskey_cap.mint(bus_info, guid=guid or "", openid=openid,
-                                login_type=login_type)
+                                login_type=login_type, qimei=q36 or None)
         if not ticket and not _WARNED["random_uskey"]:
             # 静默退回随机票是最贵的坑：请求一定被上游 403 4100404，
             # 却看着像"风控认了本机"。这里只喊一次，避免刷屏。

@@ -218,13 +218,18 @@ def status(config=None, ctx=None):
             "err": _STATE["err"]}
 
 
-def mint(bus_info, guid="", config=None, ctx=None):
-    """出一张票；失败返回 ""。"""
+def mint(bus_info, guid="", config=None, ctx=None, qimei=None):
+    """出一张票；失败返回 ""。
+
+    qimei 给定时优先用它（账号级设备指纹），否则回退 config.marvis_qimei36。
+    出票签名是 uk(appkey, qimei36, guid, busid, bus_info)，所以传给上游
+    ext.qimei36 的必须是同一个值，否则票里的 qimei 和头里的对不上。
+    """
     if not bus_info:
         return ""
     if not _load():
         return ""
-    q36 = qimei36(config, ctx)
+    q36 = (qimei or "").strip() or qimei36(config, ctx)
     if not q36:
         return ""
     with _LOCK:

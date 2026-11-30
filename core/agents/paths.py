@@ -39,10 +39,6 @@ def abs(path):
     return os.path.abspath(raw)
 
 
-def under_home(*parts):
-    return abs(os.path.join(_selected_home(), *parts))
-
-
 @contextlib.contextmanager
 def redirect(new_home):
     """在这个 with 块内把家目录换成 new_home，仅当前线程有效。"""

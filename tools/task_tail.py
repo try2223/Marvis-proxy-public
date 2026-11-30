@@ -18,8 +18,6 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB = os.path.join(ROOT, "data", "marvis.db")
 
-COLS = ("id", "state", "model", "size", "account_id", "created_at", "updated_at", "file")
-
 
 def fmt_ts(v):
     if not v:

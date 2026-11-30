@@ -7,7 +7,6 @@
   "http_timeout": 180,
   "sse_idle_timeout": 180,
   "reasoning_floor_tokens": 0,
-  "reasoning_effort_floor": "low",
   "image_workers": 3,
   "image_poll_interval": 3,
   "image_timeout": 480,
@@ -30,6 +29,7 @@
   "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
   "admin_token": "",
   "preempt_min_tokens": 1024,
+  "reasoning_effort_floor": "low",
   "reasoning_retry_cap": 4096,
   "image_retries": 1,
   "image_retry_delay": 3,
@@ -42,7 +42,8 @@
   "image_sizes": [
     512,
     768,
-    1024
+    1024,
+    1280
   ],
   "image_max_n": 4,
   "backup_interval_hours": 24,
@@ -55,5 +56,18 @@
   "max_body_bytes": 33554432,
   "uskey_backend": "auto",
   "uskey_ctx_getter_rva": 0,
-  "shim_dir": ""
+  "shim_dir": "",
+  "account_mode": "auto",
+  "active_account_id": 0,
+  "qemu_bin": "",
+  "qemu_rootfs": "",
+  "qemu_exe": "",
+  "qemu_shim_dir": "",
+  "qemu_timeout": 25,
+  "qemu_mode": "auto",
+  "qemu_python": "",
+  "risk_pause_sec": 900,
+  "slot_probe_timeout": 45,
+  "wire_model": "",
+  "image_prompt_hints": true
 }

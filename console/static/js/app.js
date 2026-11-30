@@ -7,19 +7,17 @@ import { api, esc, h, toast, toastError, store, initModal } from './core.js';
 import overview from './pages/overview.js';
 import accounts from './pages/accounts.js';
 import usage from './pages/usage.js';
-import models from './pages/models.js';
-import wiring from './pages/wiring.js';
+import agent from './pages/agent.js';
 import keys from './pages/keys.js';
-import routing from './pages/routing.js';
+import logs from './pages/logs.js';
 
 const ROUTES = [
   { id: 'overview', label: '概览', en: 'Overview', page: overview },
   { id: 'accounts', label: '账号池', en: 'Accounts', page: accounts },
   { id: 'usage', label: '用量', en: 'Traffic', page: usage },
-  { id: 'models', label: '模型', en: 'Models', page: models },
-  { id: 'wiring', label: '接线', en: 'Wiring', page: wiring },
+  { id: 'agent', label: 'Agent', en: 'Agents', page: agent },
   { id: 'keys', label: '密钥', en: 'Keys', page: keys },
-  { id: 'routing', label: '路由', en: 'Routing', page: routing },
+  { id: 'logs', label: '日志', en: 'Logs', page: logs },
 ];
 
 const view = document.getElementById('view');
@@ -57,14 +55,38 @@ function markNav(id) {
 
 /* ---------------- 路由 ---------------- */
 
+function routeParts() {
+  return (location.hash || '')
+    .replace(/^#\/?/, '')
+    .split(/[?#]/)[0]
+    .split('/')
+    .filter(Boolean);
+}
+
 function routeId() {
-  const raw = (location.hash || '').replace(/^#\/?/, '').split(/[?#]/)[0];
-  // 旧的 #/trace 链接别作废：这一页从「链路」改名成了「路由」
-  if (raw === 'trace') return 'routing';
-  return ROUTES.some((r) => r.id === raw) ? raw : 'overview';
+  const head = routeParts()[0] || '';
+  // 「路由」页已删；旧的 #/trace、#/routing 书签别再落空，统一回概览
+  if (head === 'trace' || head === 'routing') return 'overview';
+  if (head === 'settings') return 'logs';   // 这一页从「设置」改名成「日志」
+  // 模型 / 接线在 2026-11-30 并进 Agent，老书签照旧能用
+  if (head === 'models' || head === 'wiring') return 'agent';
+  return ROUTES.some((r) => r.id === head) ? head : 'overview';
+}
+
+/** 老地址 → 新地址，只改栏地址不重画（#/models → #/agent/models 等）。 */
+function normalizeHash() {
+  const parts = routeParts();
+  const head = parts[0];
+  let next = '';
+  if (head === 'models') next = '#/agent/models';
+  else if (head === 'wiring') next = '#/agent/agents';
+  else if (head === 'agent' && parts.length < 2) next = '#/agent/agents';
+  if (!next) return;
+  try { history.replaceState(null, '', next); } catch (_) {}
 }
 
 async function renderRoute() {
+  normalizeHash();          // 老地址在这里就地改写（replaceState 不会再触发 hashchange）
   const id = routeId();
   const r = ROUTES.find((x) => x.id === id);
 
@@ -76,12 +98,23 @@ async function renderRoute() {
   subEl.textContent = r.page.sub || '';
   document.title = `${r.label} · Marvis Proxy`;
 
-  view.innerHTML = '';
   view.classList.add('is-loading');
   stampEl.textContent = '读取中';
+  // 手机上接口要几百毫秒到几秒，先把旧内容留着（淡出），没有旧内容就铺一层骨架，
+  // 否则切页时就是一片空白，看着像坏了。
+  let skeleton = null;
+  if (!view.firstElementChild) {
+    skeleton = h(`<div class="skeleton">
+      <i></i><i></i><i></i>
+    </div>`);
+    view.appendChild(skeleton);
+  } else {
+    view.classList.add('is-stale');
+  }
 
   try {
     const result = await r.page.render();
+    view.classList.remove('is-stale');
     view.innerHTML = '';
     if (result && result.node) view.appendChild(result.node);
     if (result && result.cleanup) cleanup = result.cleanup;
@@ -97,7 +130,8 @@ async function renderRoute() {
     ));
     toastError(e);
   } finally {
-    view.classList.remove('is-loading');
+    if (skeleton && skeleton.parentNode) skeleton.remove();
+    view.classList.remove('is-stale', 'is-loading');
     stampEl.textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
   }
 }
@@ -106,53 +140,19 @@ async function renderRoute() {
 
 async function refresh() {
   await renderRoute();
-  await refreshFooter();
-}
-
-async function refreshFooter() {
-  try {
-    const health = await api.get('/health');
-    const bind = health.bind || {};
-    const bindEl = document.getElementById('foot-bind');
-    bindEl.textContent = `${bind.host || '?'}:${bind.port || '?'}`;
-    bindEl.classList.toggle('warn', bind.lan_reachable === false);
-
-    document.getElementById('foot-ver').textContent = health.version || '—';
-    document.getElementById('foot-pid').textContent = health.pid ? 'PID ' + health.pid : '—';
-  } catch (e) {
-    /* 侧栏读不到不影响主区 */
-  }
 }
 
 /* ---------------- 管理令牌 ---------------- */
 
 function initToken() {
-  const box = document.getElementById('token-box');
-  const input = document.getElementById('token-input');
-  const btn = document.getElementById('token-save');
-  const toggle = document.getElementById('token-toggle');
-
-  input.value = store.adminToken;
-
-  toggle.addEventListener('click', () => {
-    const open = box.hidden;
-    box.hidden = !open;
-    toggle.setAttribute('aria-expanded', String(open));
-    if (open) input.focus();
-  });
-
-  btn.addEventListener('click', () => {
-    store.adminToken = input.value.trim();
-    box.hidden = true;
-    toggle.setAttribute('aria-expanded', 'false');
-    toast(store.adminToken ? '令牌已保存' : '令牌已清除', 'good');
-    refresh();
-  });
-
+  // 左下角不再放令牌输入框；服务端真要令牌时再弹一次，填完写进 localStorage。
   window.addEventListener('marvis:unauthorized', () => {
-    box.hidden = false;
-    toggle.setAttribute('aria-expanded', 'true');
-    toast('服务端要管理令牌：填进左下角「管理令牌」', 'bad');
+    const cur = store.adminToken;
+    const t = window.prompt('服务端要管理令牌（config.json 里的 admin_token）：', cur || '');
+    if (t === null) return;
+    store.adminToken = t.trim();
+    toast(store.adminToken ? '令牌已保存，正在重新读取' : '令牌已清除', 'good');
+    refresh();
   });
 }
 
@@ -170,20 +170,7 @@ function boot() {
 
   window.addEventListener('hashchange', renderRoute);
 
-  // 令牌框点外面不自动关，Esc 关
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      const box = document.getElementById('token-box');
-      if (!box.hidden) {
-        box.hidden = true;
-        document.getElementById('token-toggle').setAttribute('aria-expanded', 'false');
-      }
-    }
-  });
-
   renderRoute();
-  refreshFooter();
-  setInterval(refreshFooter, 15000);
 }
 
 boot();

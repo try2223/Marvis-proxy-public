@@ -15,7 +15,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,6 +34,10 @@ FAILED = []
 def check(name, ok, detail=""):
     (OK if ok else FAILED).append((name, detail))
     print("%-4s %s%s" % ("ok" if ok else "FAIL", name, ("  " + detail) if detail and not ok else ""))
+
+
+class FakeCtx(dict):
+    """够 wire 用的最小 ctx：只需要 provider_block 能算出来。"""
 
 
 def _models():
@@ -174,6 +177,9 @@ def main():
 
     _key_passthrough_checks(model)
     _mixed_format_checks(model)
+    _default_checks(model)
+    _dsh_catalog_checks(model)
+    _dsh_reuse_checks(model)
     _dsh_profile_checks()
 
     print()
@@ -277,6 +283,259 @@ def _mixed_format_checks(model):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---- 一键配置的默认值（回护 MP-05）-------------------------------------------
+#
+# 界面上的「一键配置」不带任何参数。服务端得自己挑一个模型和强度，而且挑错了
+# 不能静默 —— 配置写歪了比不写更难查。
+
+def _default_checks(model):
+    import api.wire as W
+
+    tmp = _scratch("defaults")
+    try:
+        home = os.path.join(tmp, "home")
+        os.makedirs(home)
+        plant(home, ".claude/settings.json", '{"model": "old"}\n')
+        base = {"host": "127.0.0.1", "port": 8088}
+
+        def ctx(config):
+            return FakeCtx(config=config, models=_models(),
+                           data_dir=os.path.join(tmp, "data"),
+                           store=Store(os.path.join(tmp, "data", "d.db")))
+
+        with paths.redirect(home):
+            try:
+                res = W.apply_model(ctx(base), None, home=home, agent_ids=["claude-code"])
+                check("defaults: apply without model works", bool(res.get("ok")),
+                      str(res.get("results"))[:120])
+                check("defaults: picks first alias", res.get("model") == model,
+                      str(res.get("model")))
+                check("defaults: effort is high", res.get("effort") == "high",
+                      str(res.get("effort")))
+            except Exception as exc:
+                check("defaults: apply without model works", False,
+                      "%s: %s" % (type(exc).__name__, exc))
+                check("defaults: picks first alias", False, "上一步抛了")
+                check("defaults: effort is high", False, "上一步抛了")
+
+            text = open(os.path.join(home, ".claude/settings.json"), encoding="utf-8").read()
+            check("defaults: config written with default model", model in text, text[:160])
+
+            # config.json 里的 wire_model 优先
+            try:
+                res = W.apply_model(ctx(dict(base, wire_model="hy3")), None,
+                                    home=home, agent_ids=["claude-code"], force=True)
+                check("defaults: wire_model wins", res.get("model") == "hy3", str(res.get("model")))
+            except Exception as exc:
+                check("defaults: wire_model wins", False, "%s: %s" % (type(exc).__name__, exc))
+
+            # 配错的名字要报错，不许悄悄换成别的
+            try:
+                W.apply_model(ctx(dict(base, wire_model="no-such-model")), None,
+                              home=home, agent_ids=["claude-code"], force=True)
+                check("defaults: bad wire_model is rejected", False, "居然配成功了")
+            except W.WireError as exc:
+                check("defaults: bad wire_model is rejected", exc.code == "unknown_model", exc.code)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---- DSH：全部模型 + config: 嵌套（回护 MP-06）-------------------------------
+#
+# 两件事一起守：① 一键配置要把网关的全部模型写进 marvis-proxy 的 models 清单，
+# 选中的那个排第一；② provider/model/reasoningEffort 必须写在条目的 config: 下
+# ——写在条目顶层 DSH 的插件不认，等于白写（旧版本就是这么写的）。
+
+def _dsh_catalog_checks(model):
+    from core.agents.yamldoc import YamlDoc
+    import core.agents as A
+
+    tmp = _scratch("dshcat")
+    try:
+        home = os.path.join(tmp, "home")
+        os.makedirs(home)
+        plant(home, ".dsh/profiles/web/cordis.patch.yml",
+              "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n"
+              "    providers:\n      wb-proxy:\n        displayName: WB\n"
+              "        baseURL: http://127.0.0.1:8890/v1\n        models:\n"
+              "          - id: hy3\n            contextWindow: 960000\n"
+              "- id: agent-default-model\n  config:\n    provider: wb-proxy\n"
+              "    model: hy3\n")
+        plant(home, ".dsh/.credentials.yaml",
+              "version: 1\nrecords:\n  a:\n    kind: grant\nrefs:\n  WB_PROXY_API_KEY: abc\n")
+        path = os.path.join(home, ".dsh/profiles/web/cordis.patch.yml")
+        with paths.redirect(home):
+            store = settings_for(tmp)
+            adapter = A.build("dsh", home, "http://127.0.0.1:8088", "mkx_test", store,
+                              facts=facts())
+            adapter.apply(model, "high")
+        text = open(path, encoding="utf-8").read()
+        doc = YamlDoc.parse(text, "\n")
+        route = ({"id": "llm-pi-ai"}, "config", "providers", "marvis-proxy")
+        node = doc.node(route)
+        ids = []
+        for item in (node.items.get("models").items if node else []):
+            key = item.items.get("id")
+            if hasattr(key, "text"):
+                ids.append(key.text.strip("\"'"))
+        want = [m.id for m in facts().models]
+        check("dsh: writes every model", ids == [model] + [x for x in want if x != model],
+              str(ids))
+        ent = doc.node(({"id": "agent-default-model"}, "config"))
+        cfg = {}
+        if ent is not None:
+            for k, v in ent.items.items():
+                cfg[k] = getattr(v, "text", None)
+        check("dsh: provider/model/effort live under config:",
+              cfg.get("provider") == "marvis-proxy" and cfg.get("model") == model
+              and cfg.get("reasoningEffort") == "high", str(cfg))
+        top = doc.node(({"id": "agent-default-model"},))
+        flat = [k for k in ("provider", "model", "reasoningEffort")
+                if top is not None and k in top.items]
+        check("dsh: no stray keys on the entry itself", not flat, str(flat))
+        per_model = {}
+        models_node = node.items.get("models") if node else None
+        for item in (models_node.items if models_node is not None else []):
+            mid = getattr(item.items.get("id"), "text", "").strip("\"'")
+            inputs = []
+            inp = item.items.get("input")
+            for sub in (inp.items if inp is not None and hasattr(inp, "items") else []):
+                inputs.append(getattr(sub, "text", "").strip())
+            per_model[mid] = {
+                "input": inputs,
+                "reasoning": "reasoningEfforts" in item.items,
+            }
+        check("dsh: vision model declares image input",
+              per_model.get("HY-Vision-2.0-instruct", {}).get("input") == ["text", "image"],
+              str(per_model.get("HY-Vision-2.0-instruct")))
+        check("dsh: text-only model declares text input",
+              per_model.get("hy3", {}).get("input") == ["text"],
+              str(per_model.get("hy3")))
+        check("dsh: non-reasoning model has no effort table",
+              per_model.get("hy3", {}).get("reasoning") is False,
+              "hy3 被写了 reasoningEfforts")
+        adapter.rollback()
+        check("dsh: rollback restores original", open(path, encoding="utf-8").read().count(
+            "marvis-proxy") == 0, "回滚后还留着 marvis-proxy")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 新 profile 里没有 `- id: agent-default-model`：一键配置得自己补条目，回滚要
+    # 连补出来的那块一起拿掉，字节回到原样。
+    tmp = _scratch("dshnew")
+    try:
+        home = os.path.join(tmp, "home")
+        os.makedirs(home)
+        plant(home, ".dsh/profiles/web/cordis.patch.yml",
+              "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n"
+              "    providers:\n      wb-proxy:\n        displayName: WB\n"
+              "        baseURL: http://127.0.0.1:8890/v1\n")
+        plant(home, ".dsh/.credentials.yaml",
+              "version: 1\nrecords:\n  a:\n    kind: grant\nrefs:\n  WB_PROXY_API_KEY: abc\n")
+        path = os.path.join(home, ".dsh/profiles/web/cordis.patch.yml")
+        before = open(path, "rb").read()
+        with paths.redirect(home):
+            store = settings_for(tmp)
+            adapter = A.build("dsh", home, "http://127.0.0.1:8088", "mkx_test", store,
+                              facts=facts())
+            adapter.apply(model, "high")
+            text = open(path, encoding="utf-8").read()
+            check("dsh: adds the missing entry", "- id: agent-default-model" in text
+                  and text.count("            contextWindow") == len(facts().models),
+                  "条目没补上或模型不全（应写 %d 个）" % len(facts().models))
+            adapter.rollback()
+        check("dsh: rollback of an added entry is byte-identical",
+              open(path, "rb").read() == before, "回滚后文件字节变了")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---- DSH：已有等价路由时复用，不再加重复条目（回护 MP-07）------------------
+#
+# 真机事故：用户早就手配过一条 `marvisproxy`（同一个 127.0.0.1:8088、同样 7 个模型），
+# 我们又补了一条 `marvis-proxy`。模型选择器里于是出现两组一模一样的模型，点了
+# 「一键配置」看不出任何变化，用户以为没生效。这一组守：等价就复用、清掉我们以前
+# 加的那条，并且回滚逐字节还原。
+
+def _dsh_reuse_checks(model):
+    from core.agents.yamldoc import YamlDoc
+    import core.agents as A
+
+    all_ids = [m.id for m in facts().models]
+    their = "".join(
+        "          - id: %s\n            name: %s\n            contextWindow: 960000\n" % (m.id, m.display)
+        for m in facts().models)
+    patch_head = (
+        "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers:\n"
+        "      marvisproxy:\n        displayName: Marvis proxy\n"
+        "        apiKeyEnv: MARVISPROXY_API_KEY\n"
+        "        baseURL: http://127.0.0.1:8088/v1\n        models:\n" + their +
+        "      marvis-proxy:\n        displayName: Marvis Proxy\n"
+        "        apiKeyEnv: MARVIS_PROXY_API_KEY\n"
+        "        baseURL: http://127.0.0.1:8088/v1\n        models:\n" + their +
+        "- id: agent-default-model\n  config:\n    provider: marvis-proxy\n"
+        "    model: hy3\n")
+    tmp = _scratch("dshreuse")
+    try:
+        home = os.path.join(tmp, "home")
+        os.makedirs(home)
+        plant(home, ".dsh/profiles/web/cordis.patch.yml", patch_head)
+        plant(home, ".dsh/.credentials.yaml",
+              "version: 1\nrecords:\n  a:\n    kind: grant\nrefs:\n"
+              "  MARVISPROXY_API_KEY: abc\n  MARVIS_PROXY_API_KEY: def\n")
+        path = os.path.join(home, ".dsh/profiles/web/cordis.patch.yml")
+        before = open(path, "rb").read()
+        with paths.redirect(home):
+            store = settings_for(tmp)
+            adapter = A.build("dsh", home, "http://127.0.0.1:8088", "mkx_test", store,
+                              facts=facts())
+            applied = adapter.apply(model, "high")
+            text = open(path, encoding="utf-8").read()
+            doc = YamlDoc.parse(text, "\n")
+            keys = doc.keys(({"id": "llm-pi-ai"}, "config", "providers"))
+            check("dsh reuse: keeps the user's route", "marvisproxy" in keys, str(keys))
+            check("dsh reuse: drops the duplicate we added", "marvis-proxy" not in keys,
+                  str(keys))
+            ent = doc.node(({"id": "agent-default-model"}, "config"))
+            cfg = {k: getattr(v, "text", None) for k, v in ent.items.items()} if ent else {}
+            check("dsh reuse: points the default at it",
+                  cfg.get("provider") == "marvisproxy" and cfg.get("model") == model
+                  and cfg.get("reasoningEffort") == "high", str(cfg))
+            check("dsh reuse: says so in the result",
+                  any("复用" in w for w in applied.warnings), str(applied.warnings))
+            adapter.rollback()
+        check("dsh reuse: rollback is byte-identical", open(path, "rb").read() == before,
+              "回滚后字节变了")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 用户那条路由只写了部分模型：不算等价，照旧新增我们自己的路由。
+    partial = (
+        "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers:\n"
+        "      marvisproxy:\n        displayName: Marvis proxy\n"
+        "        baseURL: http://127.0.0.1:8088/v1\n        models:\n"
+        "          - id: hy3\n            contextWindow: 960000\n")
+    tmp = _scratch("dshpart")
+    try:
+        home = os.path.join(tmp, "home")
+        os.makedirs(home)
+        plant(home, ".dsh/profiles/web/cordis.patch.yml", partial)
+        plant(home, ".dsh/.credentials.yaml",
+              "version: 1\nrecords:\n  a:\n    kind: grant\nrefs:\n  WB_PROXY_API_KEY: abc\n")
+        path = os.path.join(home, ".dsh/profiles/web/cordis.patch.yml")
+        with paths.redirect(home):
+            store = settings_for(tmp)
+            adapter = A.build("dsh", home, "http://127.0.0.1:8088", "mkx_test", store,
+                              facts=facts())
+            adapter.apply(model, "high")
+            doc = YamlDoc.parse(open(path, encoding="utf-8").read(), "\n")
+            keys = doc.keys(({"id": "llm-pi-ai"}, "config", "providers"))
+            check("dsh reuse: partial route is not reused", "marvis-proxy" in keys, str(keys))
+            adapter.rollback()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---- 接线 key 透传（回护 MP-01）---------------------------------------------
 #
 # 这一组守的是一个曾经的事故：``gateway_key_of`` 兜底成字面量 "marvis-proxy"，
@@ -285,9 +544,6 @@ def _mixed_format_checks(model):
 
 def _key_passthrough_checks(model):
     import api.wire as W
-
-    class FakeCtx(dict):
-        """够 wire 用的最小 ctx：只需要 provider_block 能算出来。"""
 
     ctx = FakeCtx(config={"host": "127.0.0.1", "port": 8088}, models=_models(),
                   data_dir=os.path.join(HERE, "data"))

@@ -1,11 +1,19 @@
 # -*- coding: utf-8 -*-
-"""账号池：粘性 + 加权轮询。
+"""账号池：手动指定 + 可选加权轮询。
 
-规则（已拍板）：
+两种模式（配置 ``account_mode``）：
+  · ``manual``（默认）：**服务端不轮换**，永远只用 ``active_account_id`` 指定的那个号；
+    401/403/429 都不自动换号，错误直接抛给调用方，要换号就在控制台点「切到此号」。
+    权重、冷却、会话粘性在手动模式下都不参与选号（只拦 status != active）。
+  · ``auto``：老行为——粘性 + 加权轮询 + 401 自动 failover。
+
+auto 模式的规则：
   · 粘性键 = (client_key, session_id)；没有 session_id（生图）时退化成按 client_key 粘
   · 权重：401 → 归零 + 冷却 60s；429/5xx → -20（下限 20）；成功 → +5（上限 100）
   · 只有 401（4100403 登录态过期）算账号故障；模型不存在 4130001、生图 TASK_STATE_FAILED 都不扣分
 """
+import json
+import os
 import random
 import threading
 import time
@@ -96,6 +104,61 @@ class Pool(object):
                 "expired": len([r for r in rows if r["status"] == "expired"])}
 
     # ---------- 调度 ----------
+    # ---- 手动模式：谁在岗由人决定，服务端不轮换 ----
+    def is_manual(self):
+        """``account_mode`` 缺省即 manual（用户要求：切换账号必须手点）。"""
+        return str(self.config.get("account_mode") or "manual").strip().lower() != "auto"
+
+    def current_id(self):
+        """当前在岗号：优先 ``active_account_id``，没配过就取最小 id 的 active 号。
+
+        配的那个号被删了也回落到最小 id，避免「切过号又删号」之后整个池子哑掉。
+        """
+        want = self.config.get("active_account_id")
+        try:
+            want = int(want)
+        except (TypeError, ValueError):
+            want = 0
+        if want and self.get(want) is not None:
+            return want
+        row = self.store.q1("SELECT id FROM accounts WHERE status='active' ORDER BY id LIMIT 1")
+        return int(row["id"]) if row is not None else 0
+
+    def set_current(self, account_id):
+        """把某个号设为在岗。写回 config.json，重启后仍然生效。"""
+        row = self.get(account_id)
+        if row is None:
+            raise ValueError("账号不存在：%s" % account_id)
+        if row["status"] != "active":
+            raise ValueError("只能切到正常状态的号（当前状态：%s）" % row["status"])
+        self.config["active_account_id"] = int(account_id)
+        self._save_config({"active_account_id": int(account_id)})
+        return int(account_id)
+
+    def _save_config(self, patch):
+        """把几个键写回 config.json（临时文件 + os.replace，避免写一半断电把配置弄坏）。"""
+        data_dir = self.config.get("data_dir") or "data"
+        path = os.path.join(os.path.dirname(os.path.abspath(data_dir)), "config.json")
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                raw = json.load(f)
+        except Exception:
+            raw = {}
+        raw.update(patch)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+
+    def _currently_designated(self):
+        """手动模式选号：只认 status，不看权重/冷却/在途（在岗是人的决定）。"""
+        cid = self.current_id()
+        if not cid:
+            return None
+        row = self.get(cid)
+        return row if (row is not None and row["status"] == "active") else None
+
     def _usable(self, row):
         return row is not None and row["status"] == "active" and row["cooldown_until"] <= now() and row["weight"] > 0
 
@@ -179,9 +242,23 @@ class Pool(object):
     def pick(self, client_key="", session_id=None, respect_limit=False, exclude=None):
         """返回一条 accounts 行，或 None。respect_limit=True 时跳过已打满并发的号。
 
-        粘性规则（用户拍板）：会话锁定的号可用但打满时，**先排队等它**（默认 1.2s），
+        手动模式（默认）：只返回在岗号，``exclude`` 命中它就返回 None —— 也就是说
+        **绝不自动换号**，前端会拿到 401/403/429 的真实原因，由人去控制台点「切到此号」。
+
+        auto 模式的粘性规则：会话锁定的号可用但打满时，**先排队等它**（默认 1.2s），
         等不到才换号；换号时不改写粘性绑定，下次仍回原来的号，避免缓存来回抖。
         """
+        if self.is_manual():
+            row = self._currently_designated()
+            if row is None:
+                return None
+            if exclude and int(row["id"]) == int(exclude):
+                return None
+            if respect_limit and self._over_limit(row["id"]):
+                return None
+            self._touch(row["id"])
+            return row
+
         keep_binding = False
         if session_id:
             # 会话绑定有寿命：超过 session_ttl_days 的绑定当作不存在，重新分配（否则老会话永远粘死同一个号）

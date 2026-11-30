@@ -126,18 +126,6 @@ class YamlDoc:
                 return hit[0] + path[cut:]
         return path
 
-    @staticmethod
-    def _hashable(path) -> tuple | None:
-        """把可能还带 ``{"id": x}`` 的路径变成可哈希的真实键。"""
-        out = []
-        for step in tuple(path):
-            out.append(step if not isinstance(step, dict) else tuple(step.items()))
-        try:
-            hash(tuple(out))
-        except TypeError:  # pragma: no cover - 防御：调用方给了不可哈希的东西
-            return None
-        return tuple(out)
-
     def node(self, path: tuple) -> YNode | None:
         if any(isinstance(step, dict) for step in path):
             hit = self.entry(path)

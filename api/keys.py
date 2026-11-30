@@ -2,7 +2,9 @@
 """客户端 API Key：让 /v1/* 从「本机谁都能用」变成「凭 key 用」。
 
 设计取舍：
-  · 库里只存 sha256，不存明文；明文只在创建那一次返回。
+  · 库里存 sha256 + 一份明文：明文在创建那一次返回，之后卡片上只显示掩码，
+    要复制时由 /admin/keys/<id>/reveal 取回（2026-12-01 用户要求「之后只能点复制」，
+    只有哈希时复制不出来）。面板永远不再整段展示，只展示那一次。
   · 表里没有任何 enabled key 时 = 不校验（保持现在的零配置行为）。
   · 同一把 key 同时充当粘性身份的种子（sha256 前 16 位），换 key 就等于换会话身份。
 """
@@ -68,6 +70,19 @@ def gate(ctx, headers):
     return (True, h[:16])
 
 
+def _mask(plain, prefix):
+    """卡片上给看不给用的那一段：`mvk_abcd1234…9f3c`。
+
+    没有明文的老行只能用 prefix 拼一个更短的面具，复制按钮在那行是禁用的。
+    """
+    if plain and len(plain) > 18:
+        return plain[:12] + "…" + plain[-4:]
+    if plain:
+        return plain
+    # 老行只有前缀：就显示前缀 + 省略号，按钮那边会禁用并说明
+    return (prefix or "") + "…"
+
+
 def list_keys(ctx):
     rows = ctx["store"].q("SELECT * FROM client_keys ORDER BY created_at DESC")
     out = []
@@ -76,10 +91,18 @@ def list_keys(ctx):
         # 它确实在库里、也在用（uses 会涨），只是不出现在这个界面。
         if _kind_of(r) == KIND_WIRE:
             continue
+        plain = r["plain"] if "plain" in r.keys() else ""
+        prefix = r["prefix"] if "prefix" in r.keys() else ""
         out.append({
             "id": r["key"][:12],
-            "prefix": r["prefix"] if "prefix" in r.keys() else "",
+            "prefix": prefix,
+            # note 就是界面上那个「名字」，remark 是「备注」；note 字段保留是为了兼容
+            # 老前端与文档里的写法。
+            "name": r["note"] or "",
             "note": r["note"] or "",
+            "remark": (r["remark"] if "remark" in r.keys() else "") or "",
+            "key_masked": _mask(plain, prefix),
+            "has_plain": bool(plain),
             "enabled": bool(r["enabled"]),
             "created": r["created_at"],
             "last_used": r["last_used_at"] if "last_used_at" in r.keys() else 0,
@@ -96,14 +119,19 @@ def _kind_of(row):
 
 
 def create_key(ctx, body):
-    note = str((body or {}).get("note") or "").strip()[:80]
+    body = body or {}
+    # 新界面传 name/remark；老调用只传 note，就别把备注丢了，一并当名字。
+    name = str(body.get("name") or body.get("note") or "").strip()[:60]
+    remark = str(body.get("remark") or "").strip()[:200]
     token = PREFIX + secrets.token_hex(24)
     h = _h(token)
-    ctx["store"].x("INSERT INTO client_keys(key,note,enabled,created_at,prefix,last_used_at,uses,kind)"
-                   " VALUES(?,?,?,?,?,?,?,?)",
-                   (h, note, 1, time.time(), token[:12], 0, 0, KIND_USER))
-    return {"ok": True, "key": token, "id": h[:12], "note": note,
-            "hint": "明文只显示这一次，请立刻保存；之后 /v1/* 需带 X-API-Key 或 Authorization: Bearer <key>"}
+    ctx["store"].x(
+        "INSERT INTO client_keys(key,note,enabled,created_at,prefix,last_used_at,uses,kind,plain,remark)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (h, name, 1, time.time(), token[:12], 0, 0, KIND_USER, token, remark))
+    return {"ok": True, "key": token, "id": h[:12], "name": name, "note": name,
+            "remark": remark,
+            "hint": "明文只在弹窗里出现这一次，请立刻复制保存；之后 /v1/* 需带 X-API-Key 或 Authorization: Bearer <key>"}
 
 
 def _wire_row(ctx):
@@ -158,6 +186,13 @@ def key_action(ctx, kid, action):
                          "它跟着接线流程走，删了下次接线会自动重新发一把。"
                          "想让它失效，改 config.json 里的 admin_token 或换一台机器接。")
     k = target[0]["key"]
+    if action == "reveal":
+        # 只给「复制」用：面板不再把全文摊在卡片上，但按一下得能拿到。
+        plain = target[0]["plain"] if "plain" in target[0].keys() else ""
+        if not plain:
+            raise ValueError("这把 key 建的时候还没存明文（2026-12-01 之前的行），"
+                             "复制不出来；删掉重建一把就行")
+        return {"ok": True, "id": k[:12], "key": plain}
     if action == "disable":
         store.x("UPDATE client_keys SET enabled=0 WHERE key=?", (k,))
     elif action == "enable":
@@ -165,5 +200,5 @@ def key_action(ctx, kid, action):
     elif action == "delete":
         store.x("DELETE FROM client_keys WHERE key=?", (k,))
     else:
-        raise ValueError("action 只能是 enable/disable/delete")
+        raise ValueError("action 只能是 enable/disable/delete/reveal")
     return {"ok": True, "id": k[:12], "action": action, "required": enabled_count(ctx) > 0}

@@ -9,6 +9,8 @@ import uuid
 
 from cap import chat as chat_cap
 from cap import guard as guard_cap
+from core import live
+from core import risk as risk_cap
 from core.store import iso, now
 
 PASS_KEYS = chat_cap.PASS_KEYS + ("session_id",)
@@ -49,6 +51,14 @@ class ApiError(Exception):
         return {"error": {"message": self.message, "type": self.type,
                           "param": self.param, "code": self.code}}
 
+def _raise_risk_paused(left=None):
+    """风控熔断期内直接 503：一个字节都不往上游发。见 core/risk.py。"""
+    msg = ("上游风控期（403/4100404），池内已暂停 %d 秒；"
+           "解除可等自动到期或 POST /admin/risk/resume" % left) if left else (
+          "上游风控期（403/4100404），池内已暂停；"
+          "解除可等自动到期或 POST /admin/risk/resume")
+    raise ApiError(503, msg, "risk_paused", "service_unavailable")
+
 
 # ---------------- 模型 ----------------
 def resolve_slot(models, name):
@@ -76,7 +86,18 @@ def resolve_slot(models, name):
     raise ApiError(404, "模型不存在：%s（可用：%s）" % (name, known), "model_not_found")
 
 
-def models_payload(models):
+def models_payload(models, probe=None):
+    """对外模型清单。
+
+    ``probe`` 是 `api/admin.py:probe_slots` 落盘的结果；给了就顺手标上每个模型
+    所属槽位「上一次探测时上游报的真实模型」，页面据此画「槽位 → 真实模型 → 路由名」。
+    """
+    probed = (probe or {}).get("slots") or []
+    probed_at = (probe or {}).get("at") or ""
+    by_slot = {}
+    for it in probed:
+        if it.get("slot"):
+            by_slot[it["slot"]] = it
     data = []
     for a in models.get("aliases") or []:
         caps = a.get("caps") or {"text": True, "image": False, "tools": True, "reasoning": True}
@@ -85,9 +106,13 @@ def models_payload(models):
                 "description": a.get("desc", "")}
         # 能力字段没有 OpenAI 标准，几个客户端各认一套，能给的都给上（多的字段会被忽略）
         item["type"] = "vision" if caps.get("image") else "text"
+        # `image`（出图）跟 `vision`（吃图）是两件事：这些对话模型都能读图，但没有一个
+        # 能出图——生图走 /v1/images/generations，上游按 capabilityId="vedas.image" 路由，
+        # 库里只是打个 marvis-image 标签，跟这些别名无关。以前把 caps.image（吃图）同时
+        # 填进 image（出图），页面上就显示成「文本 视觉 出图」，是错的。
         item["capabilities"] = {"text": bool(caps.get("text", True)),
                                 "vision": bool(caps.get("image")),
-                                "image": bool(caps.get("image")),
+                                "image": False,
                                 "tools": bool(caps.get("tools")),
                                 "reasoning": bool(caps.get("reasoning"))}
         item["modalities"] = ["text", "image"] if caps.get("image") else ["text"]
@@ -110,8 +135,21 @@ def models_payload(models):
             item["max_output_tokens"] = mt
             item["maxTokens"] = mt
             item["limit"] = dict(item.get("limit") or {}, output=mt)
+        hit = by_slot.get(item.get("marvis_slot") or "")
+        if hit is not None:
+            # 「真实模型」以响应体里的 model 为准：上游会把它解析到的规范模型名回显在体里
+            # （deepseek-v4-1-flash-261017 这种），而 Marvis-Actual-Model 头是内部代号
+            # （deepseek-v4.1-flash-external），两边写法不一样。头单独留一栏备查。
+            item["actual_model"] = hit.get("body_model") or hit.get("actual_model") or ""
+            item["actual_header"] = hit.get("actual_model") or ""
+            item["actual_ok"] = bool(hit.get("ok"))
+            item["probed_at"] = probed_at
         data.append(item)
-    return {"object": "list", "data": data}
+    out = {"object": "list", "data": data}
+    if probed:
+        out["slot_probe"] = {"at": probed_at, "account": (probe or {}).get("account") or {},
+                             "slots": probed}
+    return out
 
 
 # ---------------- 续期 ----------------
@@ -308,6 +346,10 @@ def _should_retry(ctx, raw, hdrs, cur_budget):
 def chat(ctx, body, client_key):
     pool, config, models = ctx["pool"], ctx["config"], ctx["models"]
     slot, name = resolve_slot(models, body.get("model"))
+    # 风控熔断期：一个字节都不往上游发。见 core/risk.py 的说明。
+    _paused, _left = risk_cap.active()
+    if _paused:
+        _raise_risk_paused(_left)
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise ApiError(400, "messages 必须是非空数组", "invalid_messages", param="messages")
@@ -332,6 +374,14 @@ def chat(ctx, body, client_key):
 
     acc = pool.pick(client_key, session_id, respect_limit=True)
     if acc is None:
+        if pool.is_manual():
+            cid = pool.current_id()
+            if cid:
+                raise ApiError(503, "在岗账号 #%d 当前不可用（已停用/已失效/并发打满）；"
+                                    "手动模式下不会自动换号，请在控制台「账号池」点切到此号"
+                               % cid, "current_account_unavailable", "service_unavailable")
+            raise ApiError(503, "没有指定在岗账号，请先在控制台「账号池」选一个号",
+                           "no_active_account", "service_unavailable")
         # 区分「没有号」和「号都在忙」：前者要用户去加号，后者让客户端退避重试
         if pool.counts().get("active"):
             raise ApiError(429, "所有账号并发已满（account_max_concurrency），请稍后重试",
@@ -375,7 +425,8 @@ def chat(ctx, body, client_key):
                             if new_acc is not None:
                                 acc = new_acc
                                 continue
-                        alt = pool.pick(client_key, session_id, respect_limit=True, exclude=acc["id"])
+                        alt = (None if pool.is_manual()
+                               else pool.pick(client_key, session_id, respect_limit=True, exclude=acc["id"]))
                         if alt is not None and attempt < 3:
                             sys.stderr.write("[failover] 账号 %s → %s（流式）\n" % (acc["id"], alt["id"]))
                             sys.stderr.flush()
@@ -396,6 +447,16 @@ def chat(ctx, body, client_key):
                         sys.stderr.write("[device] 403 4100404 风控 → 补发 Ual-Access-MarvisExt 重试（流式）\n")
                         sys.stderr.flush()
                         continue
+                    if st == 403 and _code_of(raw_err) == "4100404":
+                        # 补过 Ual-Access-MarvisExt 之后还是风控码 → 这不是单账号问题，整池暂停
+                        _until = risk_cap.pause(config.get("risk_pause_sec") or 900,
+                                                "403/4100404")
+                        sys.stderr.write("[risk] 4100404 二次命中 → 池内暂停到 %s（流式）\n"
+                                         % iso(_until))
+                        sys.stderr.flush()
+                        _record(ctx, client_key, name, slot, acc, {}, 0, True, st)
+                        pool.release(acc["id"])
+                        _raise_risk_paused()
                     if st == 403 and attempt == 1:
                         sys.stderr.write("[upstream] 403 首次命中，1.0s 后重试一次（流式）\n")
                         sys.stderr.flush()
@@ -431,7 +492,8 @@ def chat(ctx, body, client_key):
                                  % (delay, attempt, NET_RETRY_MAX - 1))
                 sys.stderr.flush()
                 time.sleep(delay)
-                acc = pool.pick(client_key, session_id, respect_limit=True) or acc
+                if not pool.is_manual():
+                    acc = pool.pick(client_key, session_id, respect_limit=True) or acc
                 pool.acquire(acc["id"])
                 continue
             raise ApiError(502, "连接上游失败：%s" % e, "upstream_unreachable", "server_error")
@@ -462,6 +524,14 @@ def chat(ctx, body, client_key):
             sys.stderr.write("[device] 403 4100404 风控 → 补发 Ual-Access-MarvisExt 重试\n")
             sys.stderr.flush()
             continue
+        if status == 403 and _code_of(raw) == "4100404":
+            # 补过设备头之后仍是风控码 → 整池暂停，别再去敲门
+            _until = risk_cap.pause(config.get("risk_pause_sec") or 900, "403/4100404")
+            sys.stderr.write("[risk] 4100404 二次命中 → 池内暂停到 %s\n" % iso(_until))
+            sys.stderr.flush()
+            _record(ctx, client_key, name, slot, acc, {}, 0, False, status)
+            pool.release(acc["id"])
+            _raise_risk_paused()
         if status == 403 and attempt == 1:
             # 上游偶发 403（像 WAF/风控），换一次机会，不计罚分
             sys.stderr.write("[upstream] 403 首次命中，1.0s 后重试一次\n")
@@ -475,7 +545,8 @@ def chat(ctx, body, client_key):
                     acc = new_acc
                     continue
             # 续期失败：换一个号再打一次（多号池的意义就在这里），最多换 2 次
-            alt = pool.pick(client_key, session_id, respect_limit=True, exclude=acc["id"])
+            alt = (None if pool.is_manual()
+                   else pool.pick(client_key, session_id, respect_limit=True, exclude=acc["id"]))
             if alt is not None and attempt < 3:
                 sys.stderr.write("[failover] 账号 %s → %s\n" % (acc["id"], alt["id"]))
                 sys.stderr.flush()
@@ -519,7 +590,8 @@ def build_json_response(ctx, name, slot, acc, raw, hdrs, ms, raised=False, retri
         obj["_marvis"].update(retried)
     usage = obj.get("usage") or {}
     ctx["pool"].on_success(acc["id"])
-    _record(ctx, "", name, slot, acc, usage, ms, False, 200)
+    _record(ctx, "", name, slot, acc, usage, ms, False, 200,
+            actual_model=(hdrs.get("Marvis-Actual-Model") or "") if hdrs else "")
     return obj
 
 
@@ -583,9 +655,11 @@ def stream_chunks(ctx, name, slot, acc, resp, client_key="", t0=None):
     t0 = t0 or now()
     first = True
     chars = 0          # 兜底估算（上游正常会在流里带 usage，见 usage_latest）
+    first_ms = None    # 首 token 时间（ms，从 t0 起算）
     reason_chars = 0
     usage_latest = None
     finished = False
+    live.begin(rid, name, acc["id"])    # 实时输出速度：在途登记
     try:
         for kind, data in chat_cap.iter_sse(resp):
             if kind in ("ping", "timeout", "error"):
@@ -603,13 +677,19 @@ def stream_chunks(ctx, name, slot, acc, resp, client_key="", t0=None):
             obj["model"] = name
             obj["created"] = created
             if obj.get("usage"):
-                usage_latest = obj["usage"]   # 上游每个 chunk 都带累计 usage，取最后一个即可
+                # 实测：用量只在最后一包出现，前面的 chunk 里 usage 都是 null，
+                # 所以中途的实时速度只能按字符估（见 core/live.py 的说明）。
+                usage_latest = obj["usage"]
             if obj.get("choices"):
                 d = obj["choices"][0].get("delta") or {}
                 if d.get("content"):
                     chars += len(d["content"])
                 if d.get("reasoning_content"):
                     reason_chars += len(d["reasoning_content"])
+                if d.get("content") or d.get("reasoning_content"):
+                    if first_ms is None:
+                        first_ms = int((now() - t0) * 1000)
+                    live.tick_chars(rid, chars + reason_chars, name, acc["id"])
                 if first:
                     d.setdefault("role", "assistant")
                     first = False
@@ -634,8 +714,19 @@ def stream_chunks(ctx, name, slot, acc, resp, client_key="", t0=None):
                      "completion_tokens_details": {"reasoning_tokens": reason_chars // 2}}
             # 注意 ms 统一用毫秒（非流式那边也是毫秒），之前这里直接传了秒，统计表里
             # 流式请求的耗时一直是 2.9 这种诡异小数
-            _record(ctx, client_key, name, slot, acc, u, int((now() - t0) * 1000), True,
-                    200 if finished else 0)
+            total_ms = int((now() - t0) * 1000)
+            _record(ctx, client_key, name, slot, acc, u, total_ms, True,
+                    200 if finished else 0,
+                    actual_model=(resp.headers.get("Marvis-Actual-Model") or "") if resp else "",
+                    ttft_ms=first_ms or 0)
+        except Exception:
+            pass
+        try:
+            real_tokens = (usage_latest or {}).get("completion_tokens")
+            decode_ms = None
+            if first_ms is not None:
+                decode_ms = max(0, int((now() - t0) * 1000) - first_ms)
+            live.end(rid, chars + reason_chars, real_tokens, name, decode_ms=decode_ms)
         except Exception:
             pass
         # 流结束（正常/断连）都要把并发名额还回去
@@ -645,15 +736,25 @@ def stream_chunks(ctx, name, slot, acc, resp, client_key="", t0=None):
             pass
 
 
-def _record(ctx, client_key, name, slot, acc, usage, ms, stream, status):
+def _cache_tokens(usage):
+    """上游 usage 里的缓存命中数。两种写法都见过：cache_read_tokens / cached_tokens。"""
+    d = (usage or {}).get("prompt_tokens_details") or {}
+    return int(d.get("cache_read_tokens") or d.get("cached_tokens") or 0)
+
+
+def _record(ctx, client_key, name, slot, acc, usage, ms, stream, status, actual_model="", ttft_ms=0):
+    """落一条用量。`actual_model` 是上游响应头里的真名（Marvis-Actual-Model），
+    `model` 只是客户端传进来的壳子名 —— 费用估算必须认前者，判断见 console/static/js/pricing.js。"""
     try:
         ctx["store"].x(
             "INSERT INTO usage(at,iso,model,slot,account_id,prompt_tokens,completion_tokens,"
-            "total_tokens,ms,stream,status,reasoning_tokens) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "total_tokens,ms,stream,status,reasoning_tokens,actual_model,cache_tokens,ttft_ms)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (now(), iso(), name, slot, acc["id"], int(usage.get("prompt_tokens") or 0),
              int(usage.get("completion_tokens") or 0), int(usage.get("total_tokens") or 0),
              ms, 1 if stream else 0, status,
-             int(((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")) or 0)))
+             int(((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")) or 0),
+             actual_model or "", _cache_tokens(usage), int(ttft_ms or 0)))
     except Exception:
         pass
 
@@ -678,10 +779,14 @@ def normalize_image_model(model):
 
 
 def parse_size(size, allowed=None):
-    """只接受正方形：上游按边长理解尺寸。
+    """把 size 归一成 "宽x高"。
 
-    allowed 非空时再做白名单校验——实测 1280×1280 连续两次都失败（约 4 分钟才回
-    IMAGE_TASK_FAILED），与其让客户端白等，不如在入口直接 400。
+    2026-12-01 起支持非正方形：上游按文字里的「尺寸 WxH」出图，实测
+    1024x768 直接出 1024x768（52 秒、单张）。正方形仍按 image_sizes 白名单
+    收着（512/768/1024/1280 实测过），非正方形按下面的通用边界收：
+    每边 256~2048、长短边比不超过 3:1、总像素不超过 2048×2048。
+
+    allowed 为空时正方形也不查白名单（自检脚本会那样调）。
     """
     raw = str(size or "1024").strip().lower().replace("*", "x")
     if "x" in raw:
@@ -689,20 +794,28 @@ def parse_size(size, allowed=None):
         try:
             w, h = int(a), int(b)
         except ValueError:
-            raise ApiError(400, "size 写法不对：%s（示例 1024x1024）" % size, "invalid_size")
-        if w != h:
-            raise ApiError(400, "只支持正方形尺寸（当前 %dx%d）" % (w, h), "invalid_size")
-        n = w
+            raise ApiError(400, "size 写法不对：%s（示例 1024x1024 或 1024x768）" % size, "invalid_size")
     else:
         try:
-            n = int(raw)
+            w = h = int(raw)
         except ValueError:
             raise ApiError(400, "size 写法不对：%s" % size, "invalid_size")
-    if allowed and n not in allowed:
-        raise ApiError(400, "不支持的尺寸 %d×%d（可用：%s）"
-                       % (n, n, "、".join("%dx%d" % (x, x) for x in allowed)),
+
+    if w == h:
+        if allowed and w not in allowed:
+            raise ApiError(400, "不支持的尺寸 %d×%d（可用：%s）"
+                           % (w, w, "、".join("%dx%d" % (x, x) for x in allowed)),
+                           "invalid_size", param="size")
+        return "%dx%d" % (w, h)
+
+    lo, hi = 256, 2048
+    if not (lo <= w <= hi and lo <= h <= hi):
+        raise ApiError(400, "非正方形尺寸每边要在 %d~%d 之间（当前 %dx%d）" % (lo, hi, w, h),
                        "invalid_size", param="size")
-    return n
+    if max(w, h) / float(min(w, h)) > 3.0:
+        raise ApiError(400, "长短边比不能超过 3:1（当前 %dx%d）" % (w, h),
+                       "invalid_size", param="size")
+    return "%dx%d" % (w, h)
 
 
 def images_generation(ctx, body, client_key=""):

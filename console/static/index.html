@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light">
 <title>Marvis Proxy · 控制台</title>
-<link rel="icon" href="/console/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23E8E6DF'/%3E%3Crect x='11' y='11' width='10' height='10' fill='%23C43F27'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/console/fonts/fonts.css">
 <link rel="stylesheet" href="/console/css/console.css">
 </head>
@@ -24,17 +24,16 @@
     <nav class="nav" id="nav" aria-label="主导航"></nav>
 
     <div class="rail-foot">
-      <dl class="foot-list" id="foot-list">
-        <div class="foot-row"><dt>监听</dt><dd id="foot-bind" class="num">—</dd></div>
-        <div class="foot-row"><dt>版本</dt><dd id="foot-ver" class="num">—</dd></div>
-        <div class="foot-row"><dt>进程</dt><dd id="foot-pid" class="num">—</dd></div>
-      </dl>
-      <button class="token-toggle" id="token-toggle" type="button" aria-expanded="false">管理令牌</button>
-      <div class="token-box" id="token-box" hidden>
-        <label class="token-label" for="token-input">X-Admin-Token</label>
-        <input class="token-input" id="token-input" type="password" autocomplete="off" placeholder="config.json 里的 admin_token">
-        <button class="token-save" id="token-save" type="button">保存</button>
-      </div>
+      <a class="me" href="https://github.com/yy158358" target="_blank" rel="noreferrer">
+        <img class="me-avatar" src="/console/img/avatar.jpg" alt="yy158358" width="34" height="34">
+        <span class="me-text">
+          <span class="me-name">yy158358</span>
+          <span class="me-sub">GitHub 主页</span>
+        </span>
+      </a>
+      <a class="me-repo" href="https://github.com/yy158358/Marvis-proxy-public" target="_blank" rel="noreferrer">
+        <span>Marvis-proxy-public</span><span class="me-arrow" aria-hidden="true">↗</span>
+      </a>
     </div>
   </aside>
 

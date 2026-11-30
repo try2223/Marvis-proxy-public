@@ -7,7 +7,6 @@
   · 响应头 Marvis-Actual-Model / Marvis-Routed-Model / Marvis-Experiment-Id / X-Trace-Id 值得回显
 """
 import json
-import re
 import socket
 import time
 import urllib.error
@@ -67,6 +66,19 @@ def request_meta(slot, scene="agent_chat", tag="main"):
             "resp": "resp_" + uuid.uuid4().hex}
 
 
+def _acc_qimei(account):
+    """从账号行取账号级 QIMEI36。
+
+    账号行可能是 sqlite3.Row（真实链路）也可能是 dict（测试），Row 没有 .get()，
+    所以只能 try/except，不能写 account.get(...)。
+    """
+    try:
+        v = account["qimei36"]
+    except (KeyError, IndexError, TypeError):
+        return ""
+    return (v or "").strip()
+
+
 def headers(account, config, ext=None, meta=None):
     """ext=None 走配置（默认发）；True/False 强制。缺 MarvisExt 会被上游 403 4100404 风控。
 
@@ -95,7 +107,8 @@ def headers(account, config, ext=None, meta=None):
         h["Ual-Access-MarvisExt"] = device_cap.marvis_ext(
             guid, config=config, bus_info=bus_info, openid=account["openid"],
             login_type=h["Ual-Access-Login-Type"],
-            nonce=(meta or {}).get("nonce"))
+            nonce=(meta or {}).get("nonce"),
+            qimei=_acc_qimei(account))
     if meta is not None:
         h["Marvis-AgentTag"] = meta.get("tag") or "main"
         h["Marvis-Conversation-ID"] = meta.get("conv") or ""
@@ -238,15 +251,66 @@ def iter_sse(resp):
             yield "other", text
 
 
+def probe_slot(account, config, slot, timeout=45):
+    """探测一个上游槽位真正落到哪个模型。
+
+    和 ``probe()`` 的区别：那个固定打 main-auto 只看账号活不活，这个拿槽位当
+    ``model`` 打一发 ``max_tokens=1``，从响应头 ``Marvis-Actual-Model`` 读出上游
+    实际用了哪个模型（响应体的 ``model`` 一般是回显，不作为依据）。
+
+    返回 ``{ok, status, ms, actual_model, body_model, code, msg}``。
+    """
+    slot = (slot or "").strip() or "main-auto"
+    t0 = time.time()
+    payload = {"model": slot, "messages": [{"role": "user", "content": "1"}],
+               "max_tokens": 1, "stream": False}
+    meta = request_meta(slot)
+    try:
+        status, hdrs, raw = 0, None, b""
+        status, hdrs, raw, ms = call(account, config, payload, timeout, meta=meta)
+    except Exception as e:
+        return {"ok": False, "status": 0, "slot": slot,
+                "ms": int((time.time() - t0) * 1000), "msg": str(e)[:200]}
+    code = msg = body_model = ""
+    parsed = {}
+    try:
+        parsed = json.loads((raw or b"").decode("utf-8", "replace")) or {}
+    except Exception:
+        parsed = {}
+    if isinstance(parsed, dict):
+        body_model = str(parsed.get("model") or "")
+        if status != 200:
+            code = parsed.get("code")
+            msg = str(parsed.get("msg") or "")[:200]
+    if status != 200 and not msg:
+        msg = (raw or b"")[:160].decode("utf-8", "replace")
+    actual = ""
+    if hdrs is not None:
+        try:
+            actual = hdrs.get("Marvis-Actual-Model") or hdrs.get("marvis-actual-model") or ""
+        except Exception:
+            actual = ""
+    return {"ok": status == 200, "status": status, "slot": slot,
+            "ms": int(ms or (time.time() - t0) * 1000),
+            "actual_model": actual or "", "body_model": body_model,
+            "code": code, "msg": msg}
+
+
 def probe(account, config, timeout=30):
-    """探活：max_tokens=1 打 main-auto。"""
+    """探活：max_tokens=1 打 main-auto。
+
+    必须走 meta（和真实对话同一条 header 路径）：不传 meta 就只有裸 MarvisExt、
+    没有 Marvis-AgentTag / uskey bus_info，上游一律 403 4100404——探活就成了
+    「永远失败」，看不出账号到底还活着没有（2026-11-30 修）。
+    """
     t0 = time.time()
     payload = {"model": "main-auto", "messages": [{"role": "user", "content": "1"}],
                "max_tokens": 1, "stream": False}
+    meta = request_meta("main-auto")
     status, hdrs, raw = 0, None, b""
     try:
         status, hdrs, raw = 0, None, b""
-        status, hdrs, raw, ms = call(account, config, payload, timeout)
+        status, hdrs, raw, ms = call(account, config, payload, timeout, meta=meta)
     except Exception as e:
         return {"ok": False, "status": 0, "ms": int((time.time() - t0) * 1000), "msg": str(e)}
     code = msg = ""

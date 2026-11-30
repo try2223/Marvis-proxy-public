@@ -11,7 +11,9 @@
   POST /admin/login/start
   POST /admin/login/exchange
   GET  /admin/accounts
-  POST /admin/accounts/<id>/<action>
+  POST /admin/accounts/<id>/<action>      （use/refresh/disable/enable/delete/note/qimei/probe）
+  POST /admin/accounts/probe-all          （一键探测：池里每个号并发探活）
+  POST /admin/models/probe                （槽位探测：每个上游槽位打一发，读回真实模型名）
   GET  /admin/routing                    （路由视角：候选号 / 负载 / 落点）
   GET  /admin/usage
   POST /admin/cleanup
@@ -39,6 +41,7 @@ import api.wire as wire_api
 from cap import wallet as wallet_cap
 from core.backup import make_backup, start_backup_thread
 from core.pool import Pool
+from core import live
 from core.version import SERVER_ID, VERSION
 from core.store import Store
 
@@ -532,6 +535,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if path == "/admin/risk":
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                return self._json(200, admin_api.risk_status(self.ctx))
             if path == "/admin/trace":
                 # 给「另一个 agent / 另一个人」看链路用的观测口：最近 N 轮请求摘要。
                 # 只要 admin_token（配了的话）。不含票据、不含正文、不含凭证明文。
@@ -546,9 +553,13 @@ class Handler(BaseHTTPRequestHandler):
                     mins = float((qs.get("minutes") or ["60"])[0])
                 except ValueError:
                     mins = 60.0
-                return self._json(200, admin_api.trace(self.ctx, limit=lim, minutes=mins))
+                kind = (qs.get("kind") or [""])[0].strip().lower() or None
+                if kind not in (None, "chat", "image"):
+                    kind = None
+                return self._json(200, admin_api.trace(self.ctx, limit=lim, minutes=mins, kind=kind))
             if path == "/v1/models":
-                payload = openai_api.models_payload(self.ctx["models"])
+                payload = openai_api.models_payload(
+                    self.ctx["models"], admin_api.load_slot_probe(self.ctx))
                 payload["provider"] = provider_block(self.ctx)
                 return self._json(200, payload)
             if path in ("/", "/index.html"):
@@ -600,6 +611,38 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 return self._json(200, admin_api.sanitize_info(self.ctx))
+            if path == "/admin/log":
+                # 允许看的日志：logs/ 下的 .log（serve.log / watchdog.log）。只读末尾，不跟路径。
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                qs = parse_qs(u.query)
+                name = (qs.get("file") or ["serve.log"])[0]
+                if not re.fullmatch(r"[A-Za-z0-9_-]+\.log", name):
+                    return self._json(400, {"error": "只允许 logs/ 下的 .log 文件"})
+                try:
+                    tail = int((qs.get("tail") or ["200"])[0])
+                except ValueError:
+                    tail = 200
+                tail = max(10, min(2000, tail))
+                logs_dir = os.path.realpath(os.path.join(ROOT, "logs"))
+                full = os.path.realpath(os.path.join(logs_dir, name))
+                if not full.startswith(logs_dir + os.sep) or not os.path.isfile(full):
+                    return self._json(404, {"error": "没有这个日志文件", "file": name})
+                st = os.stat(full)
+                with open(full, "rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    back = min(size, 256 * 1024)   # 只回最后 256KB，日志再大也不卡
+                    fh.seek(size - back)
+                    raw = fh.read().decode("utf-8", "replace")
+                return self._json(200, {"ok": True, "file": name, "size": st.st_size,
+                                        "mtime": int(st.st_mtime),
+                                        "lines": raw.splitlines()[-tail:]})
+            if path == "/admin/live":
+                # 实时输出速度：内存里的在途请求 + 最近 5 秒的 token 增长，不碰数据库
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                return self._json(200, live.snapshot())
             if path == "/admin/backups":
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
@@ -613,7 +656,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 qs = parse_qs(u.query)
-                return self._json(200, wallet_cap.snapshot(self.ctx, force=bool(qs.get("force"))))
+                if qs.get("all"):
+                    return self._json(200, wallet_cap.snapshot_all(
+                        self.ctx, force=bool(qs.get("force"))))
+                acc_id = (qs.get("account_id") or [""])[0]
+                return self._json(200, wallet_cap.snapshot(
+                    self.ctx, force=bool(qs.get("force")),
+                    account_id=int(acc_id) if acc_id.isdigit() else None))
             if path == "/admin/keys":
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
@@ -621,19 +670,29 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/admin/accounts":
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
-                return self._json(200, admin_api.accounts(self.ctx))
+                qs = parse_qs(u.query)
+                detail = (qs.get("detail") or ["0"])[0] not in ("0", "false", "")
+                return self._json(200, admin_api.accounts(self.ctx, detail=detail))
             if path == "/admin/routing":
                 # 路由视角：候选号 / 负载 / 最后一轮落点。控制台画拓扑图用。
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 return self._json(200, admin_api.routing(self.ctx))
+            if path == "/admin/cost":
+                # 概览页专用：今日按模型 × 高峰/空闲拆好的 token 汇总 + 解码速度
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                qs = parse_qs(u.query)
+                return self._json(200, admin_api.day_summary(
+                    self.ctx, today=(qs.get("today") or ["1"])[0] not in ("0", "false", "")))
             if path == "/admin/usage":
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 qs = parse_qs(u.query)
-                if qs.get("days") or qs.get("by"):
+                if qs.get("days") or qs.get("by") or qs.get("today"):
                     return self._json(200, admin_api.usage_report(
-                        self.ctx, float((qs.get("days") or ["7"])[0]), (qs.get("by") or ["day"])[0]))
+                        self.ctx, float((qs.get("days") or ["7"])[0]), (qs.get("by") or ["day"])[0],
+                        today=bool(qs.get("today"))))
                 limit = int((qs.get("limit") or ["50"])[0])
                 return self._json(200, admin_api.usage(self.ctx, limit))
             return self._json(404, {"error": "not found: " + path})
@@ -672,15 +731,12 @@ class Handler(BaseHTTPRequestHandler):
                             "error": "接线会改本机的 agent 配置，要 admin_token"
                                      "（配置里配了 admin_token 就必须带 X-Admin-Token）",
                         })
-                self._client_key()
-                # 库里一把 key 都没有时 gate() 会放行（identity 为空），这是有意的：
-                # 此时配置里没有可用的 key，agent 第一次对话会拿到 401 并提示建 key，
-                # 比在接线这一步就失败更好定位。
-                if not getattr(self, "client_ok", True):
-                    return self._deny_key()
                 body = self._body()
-                # 把这次鉴权通过的那把 key 记进 ctx，供 wire 写配置时用
-                # （请求体没显式给 key 时，写进去的就是它，不会是别的值）。
+                # 不再要求 API key：接线是「改这台机器」，不是「跟代理说话」，
+                # 门锁是上面的 admin_token（留空 = 本机免鉴权，与 /admin/* 同一条）。
+                # 控制台的一键配置因此不用先有 key —— 没有就把服务端自己发的那把
+                # 接入钥匙（mkx_）写进配置，见 api/wire.py 的 gateway_key_of。
+                # 请求里带了 key 仍然记进 ctx，供写配置时用（带了就用它）。
                 self.ctx["wire_key"] = self._raw_key()
                 try:
                     status, payload = wire_api.handle(self.ctx, path.rsplit("/", 1)[-1], body)
@@ -737,6 +793,20 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 return self._json(200, admin_api.login_exchange(self.ctx, self._body()))
+            if path == "/admin/risk/resume":
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                return self._json(200, admin_api.risk_resume(self.ctx))
+            if path == "/admin/models/probe":
+                # 槽位探测：逐个上游槽位打一发，看它到底落到哪个模型（结果落 data/slot_probe.json）
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                return self._json(200, admin_api.probe_slots(self.ctx, self._body()))
+            if path == "/admin/accounts/probe-all":
+                # 一键探测：池里所有号并发探活（单号探测已从行内按钮撤掉）
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                return self._json(200, admin_api.probe_all(self.ctx, self._body()))
             if path.startswith("/admin/accounts/"):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})

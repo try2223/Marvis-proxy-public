@@ -84,7 +84,7 @@ _CACHE_MAX = 64
 # 通道各自有平台前提，缺资产时只会返回 ""，不会抛异常：
 #   ctypes / node 要 Windows 客户端目录；pure 要 cap/uskey_pure.py；
 #   local 要 POSIX + tools/bionic_shim 下的 .so。所以两端同一份代码可以共存。
-BACKENDS = ("auto", "ctypes", "pure", "node", "local")
+BACKENDS = ("auto", "ctypes", "pure", "node", "local", "phone", "qemu")
 _BACKEND = "auto"
 _FORCED = ""            # set_backend() 强设值，优先级最高
 _PURE = None            # cap.uskey_pure，懒加载
@@ -93,7 +93,7 @@ _LOCAL = None           # cap.uskey_local，懒加载
 _LOCAL_ERR = ""
 
 # 各后端最近一次成败，给 /health 看
-_LAST = {"ctypes": None, "pure": None, "node": None, "local": None}
+_LAST = {"ctypes": None, "pure": None, "node": None, "local": None, "qemu": None}
 
 # auto 模式的通道顺序（mint() 与 status() 共用这一份，别再各写一遍）。
 #
@@ -107,8 +107,81 @@ _LAST = {"ctypes": None, "pure": None, "node": None, "local": None}
 #   4. node    需要 beacon_napi.node + 匹配 ABI 的 node.exe，还要维持常驻子进程，
 #              通信走 stdin/stdout 行 JSON，任何一次解析失败就杀进程重启。代价最高，排最后。
 #              它和 local 永远不会同时可用（一个 Windows 一个 POSIX），排后面只影响语义。
-_AUTO_ORDER = ("ctypes", "local", "pure", "node")
+# local 排在最前：它出的票 332 字符、含 qimei36，与客户端最接近；
+# phone 通道 268 字符、不含 qimei，只作为 local 不可用时的兜底。
+# qemu 排第二：x86_64 Linux 上 local 加载不了 aarch64 的 .so，qemu-user 是那里唯一的真票通道；
+# aarch64 宿主机上 local 可用，qemu 自然被跳过（探测结果里 ok=false 不影响其它通道）。
+_AUTO_ORDER = ("local", "qemu", "phone", "ctypes", "pure", "node")
 
+
+
+
+def _qemu_mod():
+    """惰性导入 cap/uskey_qemu.py（x86_64 Linux 的 qemu-user 通道）。"""
+    global _QM
+    try:
+        return _QM
+    except NameError:
+        pass
+    try:
+        from cap import uskey_qemu as m
+        _QM = m
+        return m
+    except Exception:
+        _QM = None
+        return None
+
+
+def _qemu_ready():
+    m = _qemu_mod()
+    try:
+        return bool(m and m.available())
+    except Exception:
+        return False
+
+
+def _mint_qemu(bus_info, guid="", qimei=None):
+    """qemu-user 通道出票（x86_64 宿主跑 aarch64 小程序）。失败返回 ""。"""
+    m = _qemu_mod()
+    if m is None:
+        _note("qemu", False)
+        return ""
+    try:
+        t = m.mint(bus_info, guid=guid or "", qimei=qimei)
+        _note("qemu", bool(t))
+        return t or ""
+    except Exception:
+        _note("qemu", False)
+        return ""
+
+
+def _phone_ready():
+    """phone 通道是否可用：存在 tools/bionic_shim/_mint_one.py 且 /tmp/ukshim 里有垫片。"""
+    try:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return (os.path.exists(os.path.join(root, "tools", "bionic_shim", "_mint_one.py"))
+                and os.path.isdir("/tmp/ukshim"))
+    except Exception:
+        return False
+
+def _mint_phone(bus_info, openid="", guid=""):
+    """手机文件夹里的 Python 出票：子进程跑 tools/bionic_shim/_mint_one.py（干净进程，避免符号冲突）。"""
+    try:
+        import subprocess, os as _os, sys as _sys
+        root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+        script = _os.path.join(root, "tools", "bionic_shim", "_mint_one.py")
+        env = dict(_os.environ)
+        env["LD_LIBRARY_PATH"] = "/tmp/ukshim"
+        pr = subprocess.run([_sys.executable, script, openid or "", guid or ""],
+                            input=(bus_info or "").encode(), capture_output=True,
+                            env=env, timeout=15)
+        t = (pr.stdout or b"").decode(errors="ignore").strip()
+        ok = len(t) > 100
+        _note("phone", ok)
+        return t if ok else ""
+    except Exception:
+        _note("phone", False)
+        return ""
 
 def _find_node():
     for c in _NODE_CANDIDATES:
@@ -422,7 +495,16 @@ def status():
     has_pu = _load_pure() is not None
     has_nd = bool(_NODE and _NATIVE and os.path.exists(WORKER))
     has_lo = _local_ready()
-    avail = {"ctypes": has_ct, "pure": has_pu, "node": has_nd, "local": has_lo}
+    has_ph = _phone_ready()
+    has_qe = _qemu_ready()
+    qe_detail = {}
+    try:
+        if _qemu_mod() is not None:
+            qe_detail = _qemu_mod().status()
+    except Exception:
+        qe_detail = {}
+    avail = {"phone": has_ph, "ctypes": has_ct, "pure": has_pu, "node": has_nd,
+             "local": has_lo, "qemu": has_qe}
     if sel == "auto":
         eff = ""
         for name in _AUTO_ORDER:
@@ -431,14 +513,16 @@ def status():
                 break
     else:
         eff = sel if avail.get(sel) else ""
-    return {"ok": has_ct or has_pu or has_nd or has_lo,
+    return {"ok": has_ct or has_pu or has_nd or has_lo or has_ph or has_qe,
             "backend": eff,
             "selected": sel,
             "node": _NODE or "", "native": _NATIVE or "",
             # 这两个是升级后最容易失效的东西，暴露出来便于一眼诊断
             "app_ver": _APP_VER_EFF or APP_VER,
             "ctx_getter": ("0x%X" % _CTX_GETTER_EFF) if _CTX_GETTER_EFF else "",
-            "detail": {"ctypes": has_ct, "pure": has_pu, "node": has_nd, "local": has_lo},
+            "detail": {"ctypes": has_ct, "pure": has_pu, "node": has_nd,
+                       "local": has_lo, "phone": has_ph, "qemu": has_qe},
+            "qemu": qe_detail,
             "pure_err": _PURE_ERR,
             "local_err": _LOCAL_ERR,
             "last": {k: v for k, v in _LAST.items() if v is not None},
@@ -579,14 +663,14 @@ def _local_ready():
         return False
 
 
-def _mint_local(bus_info, guid=""):
+def _mint_local(bus_info, guid="", qimei=None):
     """本机 .so 通道：Android 上用 libqimei 出票（332 字符）。失败返回 ""。"""
     mod = _load_local()
     if mod is None:
         _note("local", False)
         return ""
     try:
-        t = mod.mint(bus_info, guid=guid or "")
+        t = mod.mint(bus_info, guid=guid or "", qimei=qimei)
         _note("local", bool(t))
         return t or ""
     except Exception:
@@ -594,7 +678,7 @@ def _mint_local(bus_info, guid=""):
         return ""
 
 
-def mint(bus_info, guid="", openid="", login_type="6", timeout=10):
+def mint(bus_info, guid="", openid="", login_type="6", timeout=10, qimei=None):
     """按 bus_info 出一张票。失败返回 ""（调用方退回随机 uskey）。
 
     通道优先级见模块级 _AUTO_ORDER（backend=auto 时按它依次试）：
@@ -607,7 +691,7 @@ def mint(bus_info, guid="", openid="", login_type="6", timeout=10):
     """
     if not bus_info:
         return ""
-    key = (bus_info, guid, openid)
+    key = (bus_info, guid, openid, qimei or "")
     with _LOCK:
         if key in _CACHE:
             return _CACHE[key]
@@ -618,8 +702,12 @@ def mint(bus_info, guid="", openid="", login_type="6", timeout=10):
                 if available() and _load_ctypes():
                     u = _mint_ctypes(bus_info)
                 _note("ctypes", bool(u))
+            elif name == "qemu":
+                u = _mint_qemu(bus_info, guid, qimei)
+            elif name == "phone":
+                u = _mint_phone(bus_info, openid, guid)
             elif name == "local":
-                u = _mint_local(bus_info, guid)
+                u = _mint_local(bus_info, guid, qimei)
             elif name == "pure":
                 u = _mint_pure(bus_info)
             elif name == "node":
@@ -670,11 +758,6 @@ def _kill():
     except Exception:
         pass
     _PROC = None
-
-
-def reset_cache():
-    with _LOCK:
-        _CACHE.clear()
 
 
 def bus_info(tag, conv, resp, scene, model, nonce, openid):

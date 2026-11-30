@@ -149,28 +149,10 @@ case "$1" in
     # 把自启钩子写成「当前安装位置」，项目目录换了只要重跑这一条
     HOOK=/etc/profile.d/99-marvis-proxy.sh
     if [ ! -d /etc/profile.d ]; then echo "本机没有 /etc/profile.d，无法装自启钩子"; exit 1; fi
-    cat > "$HOOK" <<EOF
-# 容器启动 / 登录 shell 时自动拉起马维斯反代（幂等、后台、不阻塞）
-# 由 marvis-proxy/run.sh autostart 生成，安装位置：$DIR
-MP=$DIR
-if [ -f "\$MP/watchdog.sh" ] && [ -d "\$MP/logs" ]; then
-  WDPIDF="\$MP/logs/watchdog.pid"
-  # 不信任 pid 文件：进程收尸期间 kill -0 仍返回成功、pid 会被复用、文件也可能丢失。
-  # 直接扫 /proc 找真的 watchdog.sh，顺带把 pid 文件修正回真实值。
-  ALIVE=0
-  for d in /proc/[0-9]*; do
-    [ -r "\$d/cmdline" ] || continue
-    if tr '\\0' ' ' < "\$d/cmdline" 2>/dev/null | grep -q "watchdog\\.sh run"; then
-      echo "\${d#/proc/}" > "\$WDPIDF" 2>/dev/null
-      ALIVE=1
-      break
-    fi
-  done
-  if [ "\$ALIVE" = "0" ]; then
-    ( cd "\$MP" && nohup sh watchdog.sh run >> logs/watchdog.log 2>&1 & echo \$! > "\$WDPIDF" ) >/dev/null 2>&1
-  fi
-fi
-EOF
+    # 钩子内容单一真相源：tools/autostart-hook.sh（@@MP@@ 是安装位置占位符）
+    SRC_T="$DIR/tools/autostart-hook.sh"
+    if [ ! -f "$SRC_T" ]; then echo "缺 $SRC_T，无法生成自启钩子"; exit 1; fi
+    sed "s#@@MP@@#$DIR#" "$SRC_T" > "$HOOK"
     chmod 644 "$HOOK" 2>/dev/null
     echo "自启钩子已写入 $HOOK → $DIR"
     ;;

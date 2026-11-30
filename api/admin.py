@@ -4,12 +4,14 @@ import json
 import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from cap import chat as chat_cap
 from cap import login as login_cap
 from cap import guard as guard_cap
 from cap import uskey as uskey_cap
 from core.store import iso, now
+from core import risk as risk_cap
 from core.version import VERSION
 
 
@@ -79,7 +81,8 @@ def login_exchange(ctx, body):
     guid = (pend["guid"] if pend else "") or uuid.uuid4().hex
     login_type = pend["login_type"] if pend else "QC"
 
-    r = login_cap.exchange(code, state, guid, login_type)
+    r = login_cap.exchange(code, state, guid, login_type,
+                           config=ctx.get("config"), ctx=ctx)
     if not r.get("ok"):
         raise AdminError(400, "兑换失败：%s (status=%s code=%s msg=%s)"
                          % (r.get("error"), r.get("status"), r.get("code"), r.get("msg")))
@@ -88,7 +91,7 @@ def login_exchange(ctx, body):
     info["login_type"] = login_type
     if pend:
         store.x("DELETE FROM login_pending WHERE state=?", (pend["state"],))
-    return _save(ctx, info, "exchange-url")
+    return _save(ctx, info, "login-here")
 
 
 def _save(ctx, info, source):
@@ -106,12 +109,64 @@ def _save(ctx, info, source):
 
 
 # ---------------- 账号池 ----------------
-def accounts(ctx, body=None):
+def accounts(ctx, body=None, detail=False):
+    """账号池。detail=True 时额外带上「今天用了多少」和「上游额度还剩多少」。
+
+    额度是上游网络调用（最慢 25 秒），所以页面先按基础字段渲染，钱包那一段后到再填；
+    snapshot_all 自带 60 秒缓存，和概览页共用同一份，不会因为多开一页多打上游。
+    """
     pool = ctx["pool"]
     rows = pool.masked()
+    active_id = pool.current_id()
     for r in rows:
         r["inflight"] = pool.inflight(r["id"])
-    return {"ok": True, "counts": pool.counts(), "accounts": rows}
+        r["current"] = (int(r["id"]) == active_id)
+        real = pool.get(r["id"])
+        r["tail"] = (real["openid"] or "")[-6:] if real is not None else ""
+        # 账号级设备指纹；空串 = 沿用 config.marvis_qimei36 的全局值
+        q36 = (real["qimei36"] or "") if real is not None else ""
+        r["qimei36"] = q36
+        r["qimei_short"] = (q36[:8] + "…") if q36 else ""
+    out = {"ok": True, "counts": pool.counts(), "accounts": rows,
+           "account_mode": "manual" if pool.is_manual() else "auto",
+           "active_id": active_id}
+    if not detail:
+        return out
+
+    since = _local_midnight()
+    agg = {}
+    for row in ctx["store"].q(
+            "SELECT account_id, prompt_tokens, cache_tokens, completion_tokens"
+            " FROM usage WHERE at >= ?", (since,)):
+        a = agg.setdefault(int(row["account_id"] or 0),
+                           {"requests": 0, "prompt": 0, "completion": 0, "spend": 0.0})
+        p_tok = int(row["prompt_tokens"] or 0)
+        c_tok = int(row["completion_tokens"] or 0)
+        k_tok = int(row["cache_tokens"] or 0)
+        a["requests"] += 1
+        a["prompt"] += p_tok
+        a["completion"] += c_tok
+        a["spend"] += (p_tok - k_tok + c_tok) / 2.0
+    for r in rows:
+        t = agg.get(int(r["id"]), {"requests": 0, "prompt": 0, "completion": 0, "spend": 0.0})
+        t["spend"] = int(t["spend"])
+        r["today"] = t
+
+    try:
+        from cap import wallet as wallet_cap
+        snap = wallet_cap.snapshot_all(ctx)
+        by_id = {int(w["id"]): w for w in (snap.get("accounts") or [])}
+    except Exception as e:
+        by_id = {}
+        out["wallet_error"] = str(e)[:200]
+    for r in rows:
+        w = by_id.get(int(r["id"]))
+        r["wallet"] = ({"ok": bool(w.get("ok")), "used": w.get("used"),
+                        "total": w.get("total"), "percent": w.get("percent"),
+                        "cached": bool(w.get("cached"))} if w
+                       else {"ok": False, "used": None, "total": None,
+                             "percent": None, "cached": False})
+    return out
 
 
 # ---------------- 路由视角 ----------------
@@ -344,6 +399,162 @@ def routing(ctx):
     }
 
 
+def probe_all(ctx, body=None):
+    """一键探测：池里每个号都打一次 max_tokens=1 的探活，并发 4 路。
+
+    以前是每行一个「探测」按钮，号一多就得点 N 次；现在列表头一个按钮全打。
+    探活只验 token 还能不能用，不改号的状态——失败也不自动禁用，交给人判断。
+    """
+    pool, config = ctx["pool"], ctx["config"]
+    rows = pool.all()
+    if not rows:
+        return {"ok": True, "total": 0, "passed": 0, "ms": 0, "results": []}
+
+    def one(row):
+        t0 = time.time()
+        r = chat_cap.probe({"openid": row["openid"], "access_token": row["access_token"],
+                            "guid": row["guid"], "login_type": row["login_type"]}, config)
+        return {
+            "id": row["id"],
+            "openid": (row["openid"] or "")[:6] + "…",
+            "ok": bool(r.get("ok")),
+            "status": r.get("status"),
+            "ms": int(r.get("ms") or int((time.time() - t0) * 1000)),
+            "code": r.get("code") or "",
+            "msg": str(r.get("msg") or r.get("error") or "")[:200],
+            "actual_model": r.get("actual_model") or "",
+        }
+
+    t0 = time.time()
+    out = []
+    with ThreadPoolExecutor(max_workers=min(4, len(rows))) as ex:
+        for r in ex.map(one, rows):
+            out.append(r)
+    out.sort(key=lambda x: x["id"])
+    return {"ok": True, "total": len(out), "passed": len([x for x in out if x["ok"]]),
+            "ms": int((time.time() - t0) * 1000), "results": out}
+
+
+# ---------------- 槽位探测 ----------------
+SLOT_PROBE_FILE = "slot_probe.json"
+
+
+def _slot_probe_path(ctx):
+    return os.path.join(ctx.get("data_dir") or "data", SLOT_PROBE_FILE)
+
+
+def load_slot_probe(ctx):
+    """读上次的槽位探测结果；没探过就是空 dict。文件坏了也当没探过，不拦页面。"""
+    try:
+        with open(_slot_probe_path(ctx), "r", encoding="utf-8") as f:
+            obj = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _save_slot_probe(ctx, obj):
+    path = _slot_probe_path(ctx)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def slot_order(models):
+    """槽位顺序：模型清单里的先后 → claude 兼容名用到的 → 预算表里剩下的。"""
+    order = []
+
+    def bump(name):
+        if name and name not in order:
+            order.append(name)
+
+    for a in models.get("aliases") or []:
+        bump(a.get("slot"))
+    for a in models.get("claude_aliases") or []:
+        bump(a.get("slot"))
+    for name in models.get("slot_budgets") or {}:
+        bump(name)
+    return order
+
+
+def slot_routes(models):
+    """槽位 → 路由到它的名字（我们的别名 + claude 兼容名）。"""
+    routes = {}
+    for a in models.get("aliases") or []:
+        routes.setdefault(a.get("slot"), {"aliases": [], "claude": []})
+        routes[a.get("slot")]["aliases"].append(a["name"])
+    for a in models.get("claude_aliases") or []:
+        routes.setdefault(a.get("slot"), {"aliases": [], "claude": []})
+        routes[a.get("slot")]["claude"].append(a["name"])
+    return routes
+
+
+def _probe_account(pool):
+    """挑一个号去打探测：手动模式下用当前号，否则用第一个可用号。"""
+    rows = pool.all()
+    if not rows:
+        return None
+    cur = pool.current_id() if pool.is_manual() else None
+    if cur is not None:
+        for r in rows:
+            if r["id"] == cur and r["status"] == "active":
+                return r
+    for r in rows:
+        if r["status"] == "active":
+            return r
+    return rows[0]
+
+
+def probe_slots(ctx, body=None):
+    """重新探测：逐个上游槽位打一发 max_tokens=1，读回 Marvis-Actual-Model。
+
+    上游的槽位名是我们自己起的（main-auto 之类），真正落到哪个模型只有它回的头
+    才知道——`/v1/models` 里那张表是按 models.json 写的，属于「我们以为的路由」，
+    这个接口探的是「实际的路由」。结果落 data/slot_probe.json，页面下次打开直接显示。
+    """
+    pool, config, models = ctx["pool"], ctx["config"], ctx["models"]
+    slots = slot_order(models)
+    routes = slot_routes(models)
+    row = _probe_account(pool)
+    if row is None:
+        return {"ok": True, "at": "", "total": 0, "passed": 0, "ms": 0, "slots": [],
+                "error": "池里没有账号，探不了"}
+    acc = {"openid": row["openid"], "access_token": row["access_token"],
+           "guid": row["guid"], "login_type": row["login_type"]}
+    timeout = float(config.get("slot_probe_timeout") or 45)
+
+    def one(slot):
+        r = chat_cap.probe_slot(acc, config, slot, timeout=timeout)
+        rt = routes.get(slot) or {"aliases": [], "claude": []}
+        actual = r.get("actual_model") or ""
+        body_model = r.get("body_model") or ""
+        # venus-vision-llm 这类槽位打进来会回 server:279790 / model=default，
+        # 那是网关内部编号，不是模型名——标出来，别让人以为真探到了。
+        odd = bool(actual.startswith("server:") or body_model.strip().lower() == "default")
+        return {"slot": slot, "ok": bool(r.get("ok")), "status": r.get("status"),
+                "ms": r.get("ms"), "actual_model": actual,
+                "body_model": body_model, "odd": odd,
+                "code": r.get("code"), "msg": str(r.get("msg") or "")[:200],
+                "aliases": rt["aliases"], "claude": rt["claude"]}
+
+    t0 = time.time()
+    out = []
+    with ThreadPoolExecutor(max_workers=min(3, max(1, len(slots)))) as ex:
+        for r in ex.map(one, slots):
+            out.append(r)
+    out.sort(key=lambda x: slots.index(x["slot"]))
+    res = {"ok": True, "at": iso(),
+           "account": {"id": row["id"], "openid": (row["openid"] or "")[:6] + "…"},
+           "total": len(out), "passed": len([x for x in out if x["ok"]]),
+           "ms": int((time.time() - t0) * 1000), "slots": out}
+    try:
+        _save_slot_probe(ctx, res)
+    except OSError as e:
+        res["warning"] = "结果没写进 %s：%s" % (_slot_probe_path(ctx), e)
+    return res
+
+
 def account_action(ctx, account_id, action, body=None):
     pool, config = ctx["pool"], ctx["config"]
     row = pool.get(account_id)
@@ -368,7 +579,23 @@ def account_action(ctx, account_id, action, body=None):
     if action == "delete":
         pool.delete(account_id)
         return {"ok": True, "deleted": account_id}
-    raise AdminError(400, "未知动作：%s（probe/refresh/disable/enable/delete）" % action)
+    if action == "use":
+        try:
+            active_id = pool.set_current(account_id)
+        except ValueError as e:
+            raise AdminError(400, str(e))
+        return {"ok": True, "active_id": active_id}
+    if action == "qimei":
+        q36 = str((body or {}).get("qimei36") or "").strip()
+        if q36 and (len(q36) != 36 or any(c not in "0123456789abcdefABCDEF" for c in q36)):
+            raise AdminError(400, "qimei36 必须是 36 位十六进制（留空表示用全局值）")
+        ctx["store"].x("UPDATE accounts SET qimei36=? WHERE id=?", (q36.lower(), account_id))
+        return {"ok": True, "qimei36": q36.lower()}
+    if action == "note":
+        note = str((body or {}).get("note") or "").strip()[:200]
+        ctx["store"].x("UPDATE accounts SET note=? WHERE id=?", (note, account_id))
+        return {"ok": True, "note": note}
+    raise AdminError(400, "未知动作：%s（use/probe/refresh/disable/enable/delete/note/qimei）" % action)
 
 
 # ---------------- 其它 ----------------
@@ -384,44 +611,296 @@ REPORT_BUCKETS = {
 }
 
 
-def usage_report(ctx, days=7, by="day"):
-    """按天 / 按模型 / 按账号聚合。纯 SQL GROUP BY，不需要新表。"""
+def usage_report(ctx, days=7, by="day", today=False):
+    """按天 / 按模型 / 按账号聚合。纯 SQL GROUP BY，不需要新表。
+
+    ``days`` 是「最近 N×24 小时」的滚动窗口；``today=True`` 改成「本机时区的今天零点起」，
+    概览页的「今日」必须用后者，否则过了零点还会把昨天后半段算进来。
+    """
     if by not in REPORT_BUCKETS:
         raise AdminError(400, "by 只能是 day / model / account")
     expr = REPORT_BUCKETS[by]
-    since = now() - float(days) * 86400
+    if today:
+        import time as _time
+        t = _time.localtime()
+        since = _time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+    else:
+        since = now() - float(days) * 86400
     rows = ctx["store"].q(
         "SELECT {e} AS bucket, COUNT(*) AS requests,"
         " COALESCE(SUM(prompt_tokens),0) AS prompt_tokens,"
         " COALESCE(SUM(completion_tokens),0) AS completion_tokens,"
         " COALESCE(SUM(total_tokens),0) AS total_tokens,"
         " COALESCE(SUM(reasoning_tokens),0) AS reasoning_tokens,"
+        " COALESCE(SUM(cache_tokens),0) AS cache_tokens,"
         " CAST(COALESCE(AVG(ms),0) AS INTEGER) AS avg_ms,"
         " COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) AS errors,"
         " COALESCE(SUM(CASE WHEN status=429 THEN 1 ELSE 0 END),0) AS throttled,"
         " COALESCE(SUM(CASE WHEN stream=1 THEN 1 ELSE 0 END),0) AS streaming"
-        " FROM usage WHERE at >= ? GROUP BY bucket ORDER BY bucket".format(e=expr),
+        " FROM usage WHERE at >= ? AND COALESCE(kind,'chat') != 'image'"
+        " GROUP BY bucket ORDER BY bucket".format(e=expr),
         (since,))
     items = [dict(r) for r in rows]
+    for it in items:                       # 生图另算：它们没有 token，混进均值/p95 会毁掉口径
+        it["images"] = 0
+        it["points"] = 0.0
+    imgrows = ctx["store"].q(
+        "SELECT {e} AS bucket, COUNT(*) AS images, COALESCE(SUM(points),0) AS points"
+        " FROM usage WHERE at >= ? AND kind='image' GROUP BY bucket".format(e=expr),
+        (since,))
+    by_bucket = {r["bucket"]: r for r in imgrows}
+    for it in items:
+        ir = by_bucket.get(it["bucket"])
+        if ir:
+            it["images"] = ir["images"]
+            it["points"] = ir["points"]
     for it in items:                       # p95 单独取，避免在 SQL 里算分位
         b = ctx["store"].q(
             "SELECT ms FROM usage WHERE at >= ? AND {e} IS NOT NULL AND {e} = ?"
+            " AND COALESCE(kind,'chat') != 'image' AND ms IS NOT NULL"
             " ORDER BY ms".format(e=expr), (since, it["bucket"]))
         vals = [x["ms"] for x in b if x["ms"] is not None]
         it["p95_ms"] = vals[int(len(vals) * 0.95)] if vals else 0
+    # ---- 按「模型 × 账号」的明细（明细表用）----
+    # 一张表里既有模型又有账号：同模型的多行在页面上用 rowspan 合并，
+    # 所以这里必须按模型分组返回（前端不排序，照着顺序渲染）。
+    mrows = ctx["store"].q(
+        "SELECT CASE WHEN model = '' THEN '未知' ELSE model END AS name,"
+        " account_id AS account_id,"
+        " COUNT(*) AS requests,"
+        " COALESCE(SUM(prompt_tokens),0) AS prompt_tokens,"
+        " COALESCE(SUM(completion_tokens),0) AS completion_tokens,"
+        " COALESCE(SUM(total_tokens),0) AS total_tokens,"
+        " COALESCE(SUM(reasoning_tokens),0) AS reasoning_tokens,"
+        " COALESCE(SUM(cache_tokens),0) AS cache_tokens,"
+        " CAST(COALESCE(AVG(ms),0) AS INTEGER) AS avg_ms,"
+        " COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) AS errors,"
+        " COALESCE(SUM(CASE WHEN status=429 THEN 1 ELSE 0 END),0) AS throttled,"
+        " COALESCE(SUM(CASE WHEN stream=1 THEN 1 ELSE 0 END),0) AS streaming,"
+        " COALESCE(SUM(CASE WHEN kind='image' THEN 1 ELSE 0 END),0) AS images,"
+        " COALESCE(SUM(points),0) AS points"
+        " FROM usage WHERE at >= ? GROUP BY name, account_id", (since,))
+    model_rows = [dict(r) for r in mrows]
+    # 模型总计决定模型之间的顺序（token 多的在前），组内按各行 token 降序
+    model_total = {}
+    for r in model_rows:
+        model_total[r["name"]] = model_total.get(r["name"], 0) + (r["total_tokens"] or 0)
+    model_rows.sort(key=lambda r: (-model_total[r["name"]], r["name"],
+                                   -(r["total_tokens"] or 0), r["account_id"] or 0))
+    # 账号列只给序号 #N；备注按 trace 同一套口径遮掉实现痕迹
+    notes = {}
+    for a in ctx["store"].q("SELECT id, note FROM accounts"):
+        hint = (a["note"] or "").strip().lower()
+        notes[a["id"]] = hint[:24] if hint and "recon" not in hint and "added by" not in hint else ""
+    for r in model_rows:
+        aid = r.get("account_id")
+        r["acc_no"] = ("#%d" % aid) if aid else ""
+        r["account"] = notes.get(aid, "") if aid else ""
+        # 号被删了但历史用量还在：标出来，别让页面上出现一个账号列表里找不到的 #5
+        r["acc_gone"] = bool(aid) and aid not in notes
+        # 对话行的额度点：与 spend 同一条公式（缓存输入不计费、结果除 2）；
+        # 生图行用 points（钱包差值量的），两条加起来就是卡片里的消耗
+        r["spend"] = ((r.get("prompt_tokens") or 0) - (r.get("cache_tokens") or 0)
+                      + (r.get("completion_tokens") or 0)) / 2.0
+    mms = ctx["store"].q(
+        "SELECT CASE WHEN model = '' THEN '未知' ELSE model END AS name,"
+        " account_id, ms"
+        " FROM usage WHERE at >= ? AND ms IS NOT NULL", (since,))
+    bucket_ms = {}
+    for r in mms:
+        bucket_ms.setdefault((r["name"], r["account_id"]), []).append(r["ms"])
+    for r in model_rows:
+        vals = bucket_ms.get((r["name"], r["account_id"]), [])
+        r["p95_ms"] = vals[int(len(vals) * 0.95)] if vals else 0
+
+    # 整区间 p95：把窗口内所有请求的耗时放一起重算，才是「最慢 5%」的真实门槛。
+    # 各组 p95 再取 max 是错的口径（少请求的组会被单条慢请求放大）。
+    allms = ctx["store"].q(
+        "SELECT ms FROM usage WHERE at >= ? AND ms IS NOT NULL"
+        " AND COALESCE(kind,'chat') != 'image' ORDER BY ms", (since,))
+    allvals = [x["ms"] for x in allms]
+    overall_p95 = allvals[int(len(allvals) * 0.95)] if allvals else 0
+
     tot = ctx["store"].q1(
         "SELECT COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS total_tokens"
-        " FROM usage WHERE at >= ?", (since,))
-    return {"ok": True, "days": days, "by": by, "since": int(since), "items": items,
+        " FROM usage WHERE at >= ? AND COALESCE(kind,'chat') != 'image'", (since,))
+
+    # ---- 下面几块是给卡片化图表用的汇总，一次查询算完，别在循环里再打库 ----
+    import time as _time
+    wrows = ctx["store"].q(
+        "SELECT at, ms, ttft_ms, prompt_tokens, cache_tokens, total_tokens, completion_tokens,"
+        " kind, points FROM usage WHERE at >= ?", (since,))
+    ttfts = sorted(x["ttft_ms"] for x in wrows if x["ttft_ms"])
+    ttft_p50 = ttfts[len(ttfts) // 2] if ttfts else 0
+    ttft_p95 = ttfts[int(len(ttfts) * 0.95)] if ttfts else 0
+    # 输出速度：只算「首字之后」的解码时间，攒批样本（解码 < 600ms）不计入
+    sp_tokens = 0
+    sp_ms = 0
+    sp_n = 0
+    for x in wrows:
+        c = x["completion_tokens"] or 0
+        ms = x["ms"] or 0
+        ttft = x["ttft_ms"] or 0
+        dec = ms - ttft
+        if c > 0 and ttft > 0 and dec >= 600:
+            sp_tokens += c
+            sp_ms += dec
+            sp_n += 1
+    out_speed = round(sp_tokens / (sp_ms / 1000.0), 1) if sp_ms else 0.0
+    # 上游计费口径：对话消耗 = (非缓存输入 + 输出) / 2；生图那条链不回 token，
+    # 只能用它事后量到的额度点（kind='image' 的 points，见 core/imgmeter.py）。
+    spend = sum(((x["prompt_tokens"] or 0) - (x["cache_tokens"] or 0) + (x["completion_tokens"] or 0)) / 2.0
+                for x in wrows if (x["kind"] or "chat") != "image")
+    image_points = sum((x["points"] or 0) for x in wrows if (x["kind"] or "chat") == "image")
+    spend += image_points
+    images = sum(1 for x in wrows if (x["kind"] or "chat") == "image")
+    # 「待入账」只算还在等钱包回填的；改造前补记的行点数无从回溯，不算待入账
+    images_pending = 0
+    for x in ctx["store"].q(
+            "SELECT detail FROM usage WHERE at >= ? AND kind='image' AND points IS NULL",
+            (since,)):
+        if "历史补记" not in (x["detail"] or ""):
+            images_pending += 1
+    try:
+        n_acc = int(ctx["store"].q1("SELECT COUNT(*) AS n FROM accounts")["n"] or 0)
+    except Exception:
+        n_acc = 0
+    prompt_sum = sum(x["prompt_tokens"] or 0 for x in wrows)
+    cache_sum = sum(x["cache_tokens"] or 0 for x in wrows)
+    hourly = [0] * 24
+    hms_sum = [0] * 24
+    hms_cnt = [0] * 24
+    for x in wrows:
+        hh = _time.localtime(x["at"]).tm_hour
+        hourly[hh] += 1
+        if x["ms"]:
+            hms_sum[hh] += x["ms"]
+            hms_cnt[hh] += 1
+    hourly_ms = [int(hms_sum[i] / hms_cnt[i]) if hms_cnt[i] else 0 for i in range(24)]
+    top = ctx["store"].q(
+        "SELECT CASE WHEN model = '' THEN '未知' ELSE model END AS name,"
+        " COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS tokens"
+        " FROM usage WHERE at >= ? AND COALESCE(kind,'chat')!='image'"
+        " GROUP BY name ORDER BY tokens DESC LIMIT 8", (since,))
+    top_list = [dict(r) for r in top]
+
+    return {"ok": True, "days": days, "by": by, "today": bool(today), "since": int(since), "items": items,
+            "p95_ms": overall_p95, "p95_n": len(allvals),
+            "ttft_p50": ttft_p50, "ttft_p95": ttft_p95,
+            "out_speed": out_speed, "out_speed_n": sp_n, "out_speed_ms": sp_ms,
+            "spend": int(spend), "quota": 10000000 * n_acc, "accounts": n_acc,
+            "images": images, "image_points": int(image_points), "images_pending": images_pending,
+            "cache_tokens": cache_sum,
+            "cache_pct": round(cache_sum * 100.0 / prompt_sum, 1) if prompt_sum else 0.0,
+            "hourly": hourly,
+            "hourly_ms": hourly_ms,
+            "top_models": top_list,
+            "model_rows": model_rows,
             "total": dict(tot) if tot else {"requests": 0, "total_tokens": 0}}
 
 
 TRACE_FIELDS = ("at", "time", "model", "slot", "prompt_tokens",
                 "completion_tokens", "reasoning_tokens", "total_tokens", "ms",
-                "stream", "status", "kind")
+                "stream", "status", "kind", "cache_tokens", "points", "detail")
 
 
-def trace(ctx, limit=20, minutes=60):
+def _local_midnight():
+    import time as _time
+    t = _time.localtime()
+    return _time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def _is_peak(ts):
+    """北京时间周一至周五 09:00-12:00 / 14:00-18:00 计高峰价，其余半价。
+
+    与前端 `pricing.js` 的 `isPeak()` 是同一条规则；改一处必须改另一处。
+    """
+    import time as _time
+    t = _time.localtime(ts)
+    if t.tm_wday >= 5:
+        return False
+    return 9 <= t.tm_hour < 12 or 14 <= t.tm_hour < 18
+
+
+def day_summary(ctx, today=True):
+    """今日聚合：给概览页用。
+
+    逐条行（/admin/usage?limit=1000）动辄 380 KB，手机上要等几秒才有内容；
+    这里在服务端把「按模型 × 高峰/空闲」的 token 拆好，再单独算一个解码速度，
+    回给页面只有几百字节。金额仍由前端价目表乘出来（价格只放一处）。
+    """
+    days = 1
+    since = _local_midnight() if today else now() - days * 86400
+    rows = ctx["store"].q(
+        # 生图行没有 token，混进来会把「按模型金额」算成 0 还占请求数，
+        # 它的额度点在 /admin/usage 的 points 里，不进这张 token 表。
+        "SELECT at, COALESCE(NULLIF(actual_model,''), model) AS model,"
+        " prompt_tokens, completion_tokens, cache_tokens, ms, ttft_ms, status"
+        " FROM usage WHERE at >= ? AND COALESCE(kind,'chat')!='image'", (since,))
+
+    models = {}
+    total = {"requests": 0, "prompt": 0, "completion": 0, "cache": 0, "errors": 0}
+    sp_since = _local_midnight()   # 速度口径固定为今天 00:00–23:59
+    sp_until = sp_since + 86399
+    sp_tokens = 0
+    sp_decode_ms = 0
+    sp_n = 0
+    for r in rows:
+        m = r["model"] or "unknown"
+        peak = _is_peak(r["at"])
+        slot = models.setdefault(m, {
+            "model": m,
+            "requests": 0,
+            "prompt": 0, "completion": 0, "cache": 0, "errors": 0,
+            "peak": {"prompt": 0, "completion": 0, "cache": 0},
+            "off": {"prompt": 0, "completion": 0, "cache": 0},
+        })
+        b = slot["peak"] if peak else slot["off"]
+        p_tok = int(r["prompt_tokens"] or 0)
+        c_tok = int(r["completion_tokens"] or 0)
+        k_tok = int(r["cache_tokens"] or 0)
+        b["prompt"] += p_tok
+        b["completion"] += c_tok
+        b["cache"] += k_tok
+        slot["requests"] += 1
+        slot["prompt"] += p_tok
+        slot["completion"] += c_tok
+        slot["cache"] += k_tok
+        total["requests"] += 1
+        total["prompt"] += p_tok
+        total["completion"] += c_tok
+        total["cache"] += k_tok
+        if int(r["status"] or 0) >= 400:
+            slot["errors"] += 1
+            total["errors"] += 1
+        # 解码速度按自然日统计：00:00–23:59，不管外面查的是几天
+        ttft = int(r["ttft_ms"] or 0)
+        ms = int(r["ms"] or 0)
+        if r["at"] >= sp_since and c_tok > 0 and ttft > 0 and ms - ttft >= 600:
+            sp_tokens += c_tok
+            sp_decode_ms += ms - ttft
+            sp_n += 1
+
+    items = sorted(models.values(), key=lambda x: -x["requests"])
+
+    return {
+        "ok": True,
+        "today": bool(today),
+        "since": int(since),
+        "total": total,
+        "models": items,
+        "speed": {
+            "from": int(sp_since),
+            "to": int(sp_until),
+            "n": sp_n,
+            "tokens": sp_tokens,
+            "decode_ms": sp_decode_ms,
+            "tps": (sp_tokens / (sp_decode_ms / 1000.0)) if sp_decode_ms else 0,
+        },
+    }
+
+
+def trace(ctx, limit=20, minutes=60, kind=None):
     """最近 N 轮请求摘要，给「另一个人 / 另一个 agent」看链路用。
 
     只读 usage 表。**不含** uskey/票据（按用户要求不加），**不含** prompt 正文，
@@ -439,21 +918,26 @@ def trace(ctx, limit=20, minutes=60):
         " u.prompt_tokens AS prompt_tokens, u.completion_tokens AS completion_tokens,"
         " u.reasoning_tokens AS reasoning_tokens, u.total_tokens AS total_tokens,"
         " u.ms AS ms, u.stream AS stream, u.status AS status, u.kind AS kind,"
+        " u.cache_tokens AS cache_tokens, u.points AS points, u.detail AS detail,"
         " a.note AS acc_hint, a.id AS acc_id"
         " FROM usage u LEFT JOIN accounts a ON a.id = u.account_id"
-        " WHERE u.at >= ? ORDER BY u.id DESC LIMIT ?", (since, limit))
+        " WHERE u.at >= ?" + (" AND u.kind = ?" if kind else "")
+        + " ORDER BY u.at DESC, u.id DESC LIMIT ?",
+        (since, kind, limit) if kind else (since, limit))
     items = []
     for r in rows:
         d = dict(r)
         hint = (d.pop("acc_hint", "") or "").strip().lower()
-        d.pop("acc_id", None)
+        aid = d.pop("acc_id", None)
         # 备注只在「是正常人写的说明」时才外露；"recon 实测链路取得的凭证"、
-        # "added by exchange-url" 这类是实现细节/取证痕迹，一律折成 account。
+        # "added by exchange-url" 这类是实现细节/取证痕迹，一律不外露。
         if hint and "recon" not in hint and "added by" not in hint:
             d["account"] = hint[:24]
         else:
-            d["account"] = "account"
-        items.append({k: d.get(k) for k in TRACE_FIELDS + ("account",)})
+            d["account"] = ""
+        # 账号编号只给「#1」这种序号，不带 openid/token；控制台的账号页用的也是这个号
+        d["acc_no"] = ("#%d" % aid) if aid else ""
+        items.append({k: d.get(k) for k in TRACE_FIELDS + ("account", "acc_no")})
     acc = ctx["store"].q1("SELECT COUNT(*) n FROM accounts")
     return {
         "ok": True,
@@ -484,14 +968,31 @@ def health(ctx):
         "accounts": pool.counts(),
         "accounts_expiring": len([r for r in rows if r.get("expiry_warn")]),
         "accounts_expired": pool.counts().get("expired", 0),
+        # 选号模式：manual = 只用在岗号、不自动换号（默认）；auto = 粘性+加权轮询
+        "account_mode": "manual" if pool.is_manual() else "auto",
+        "active_account": pool.current_id(),
         "models": [a["name"] for a in ctx["models"].get("aliases") or []],
         "tasks_running": tasks["n"] if tasks else 0,
         "inflight": pool.total_inflight(),
         "last_cleanup": ctx.get("last_cleanup"),
         "uskey": _uskey_brief(),
+        # 风控熔断状态：paused=true 时所有对话请求直接 503，不碰上游
+        "risk": risk_cap.status(),
         "bind": _bind_brief(ctx),
         "version": VERSION,
     }
+
+
+def risk_status(ctx, body=None):
+    """风控熔断状态。"""
+    return {"ok": True, "risk": risk_cap.status()}
+
+
+def risk_resume(ctx, body=None):
+    """手动解除熔断（自动到期之外的口子）。"""
+    before = risk_cap.status()
+    risk_cap.reset()
+    return {"ok": True, "before": before, "now": risk_cap.status()}
 
 
 def _bind_brief(ctx):

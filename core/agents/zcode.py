@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 
 from .base import Adapter, Entry
-from .atomic import newline_of, to_newline
+from .atomic import to_newline
 
 PROVIDER_CONFIG = ".zcode/v2/provider_config.json"
 DESKTOP_CONFIG = ".zcode/v2/config.json"
@@ -231,9 +231,6 @@ def _load(text: str) -> dict:
     return doc
 
 
-_ARRAY_RE = re.compile(r"\[\s*(?:[^\[\]{},]+(?:,\s*[^\[\]{},]+)*)?\s*\]", re.S)
-_OBJECT_RE = re.compile(r"\{[^{}]*\}", re.S)
-
 
 def _dump(doc: dict, original: str, newline: str, style: dict | None = None) -> str:
     """按文件自己的排版序列化，改一个键就只差一行。
@@ -258,19 +255,6 @@ def _dump(doc: dict, original: str, newline: str, style: dict | None = None) -> 
     if style.get("trailing_newline", original.endswith("\n") or not original):
         return out.rstrip("\r\n") + newline if out.strip() else out
     return out.rstrip("\r\n")
-
-
-def _split_sep(separator: str, indent) -> tuple[str, str]:
-    """``json.dumps`` 的两个分隔符：(项之间, 键值之间)。
-
-    只有项分隔符是真选择（有的文件写 ``[1, 2]``，有的写 ``[1,2]``）；键值分隔符在缩进
-    输出里恒为 ``": "``、紧凑形式里恒为 ``":"``。注意 ``json.dumps`` 带缩进时会把项分隔
-    符接在逗号后面，所以传 ``", "`` 会在每个非末键后留下尾随空格 —— 这里两者都钉死，
-    不从文件推。
-    """
-    if indent is None:
-        return (", ", ": ") if separator == ", " else (",", ":")
-    return (",", ": ")
 
 
 def _style_of(text: str) -> dict:

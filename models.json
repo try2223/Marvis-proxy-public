@@ -99,7 +99,7 @@
     {
       "name": "HY-Vision-2.0-instruct",
       "slot": "hunyuan-turbos-vision",
-      "desc": "视觉档，可吃图（原 marvis-vision）",
+      "desc": "视觉档，可吃图；marvis-vision 是它的另一个名字（同一槽位）",
       "reasoning_budget": 64,
       "caps": {
         "text": true,
@@ -112,24 +112,8 @@
       "max_output_tokens": 4096,
       "alts": [
         "hy-vision-2.0",
-        "hy-vision"
-      ]
-    },
-    {
-      "name": "marvis-vision",
-      "slot": "hunyuan-turbos-vision",
-      "desc": "视觉别名（与 HY-Vision-2.0-instruct 同槽位，名字里带 vision 便于客户端识别）",
-      "reasoning_budget": 64,
-      "caps": {
-        "text": true,
-        "image": true,
-        "tools": false,
-        "reasoning": false
-      },
-      "display": "HY-Vision-2.0（视觉）· marvis-vision 别名",
-      "context_window": 44000,
-      "max_output_tokens": 4096,
-      "alts": [
+        "hy-vision",
+        "marvis-vision",
         "marvis-vision-alias"
       ]
     }

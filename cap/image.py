@@ -8,8 +8,6 @@
   · 典型耗时 60–110s，失败样本约 210–420s（云端沙箱内部失败，任务照常受理）
   · MarvisExt 可选（实测去掉照样成功），由 config.send_marvis_ext 控制
 """
-import base64
-
 from cap import device as device_cap
 import json
 import urllib.error
@@ -52,9 +50,31 @@ def headers(account, config, conv_id, accept="text/event-stream", with_content_t
     return h
 
 
-def submit_payload(prompt, size):
-    text = ("全局任务目标为：%s\n当前任务目标为：%s，尺寸 %dx%d，只生成 1 张，格式 PNG。"
-            % (prompt, prompt, size, size))
+def parse_dims(size):
+    """把 1024 / "1024" / "1024x768" 统一成 (宽, 高)。
+
+    2026-12-01 实测：上游按文字里的「尺寸 WxH」出图，非正方形同样成立
+    （1024x768 出图 1024x768、52 秒），所以尺寸不必是正方形。
+    """
+    raw = str(size or "1024").strip().lower().replace("*", "x")
+    if "x" in raw:
+        a, _, b = raw.partition("x")
+        return int(a), int(b)
+    n = int(raw)
+    return n, n
+
+
+def submit_payload(prompt, size, hints=True):
+    """把用户提示词原样放前面，尺寸/张数/格式另起一行。
+
+    2026-12-01 实测：尺寸只能靠文字说 —— 同样的请求，把 width/height/size/aspectRatio
+    塞进 metadata 与 configuration、文字里不写尺寸，上游照样自己决定（回了
+    1536x1024 + 1024x1536 两张）。所以 hints=False 时只能接受「上游自己挑尺寸」。
+    """
+    text = (prompt or "").strip()
+    if hints:
+        w, h = parse_dims(size)
+        text = "%s\n\n输出要求：尺寸 %dx%d，只生成 1 张，格式 PNG。" % (text, w, h)
     return json.dumps({
         "method": "SendStreamingMessage",
         "params": {
@@ -71,13 +91,13 @@ def submit_payload(prompt, size):
     }, ensure_ascii=False).encode()
 
 
-def submit(account, config, prompt, size, conv_id, on_event=None, timeout=120):
+def submit(account, config, prompt, size, conv_id, on_event=None, timeout=120, hints=True):
     """提交任务，读 SSE 直到拿到 task id（或流结束）。
 
     返回 {"ok":True,"task_id","context_id","stage"} 或 {"ok":False,"error","status"}。
     401 等 HTTP 错误也走 ok=False，由调用方决定是否扣分。
     """
-    req = urllib.request.Request(RPC, data=submit_payload(prompt, size),
+    req = urllib.request.Request(RPC, data=submit_payload(prompt, size, hints),
                                  headers=headers(account, config, conv_id), method="POST")
     task_id = ""
     context_id = ""
