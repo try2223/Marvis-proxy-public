@@ -47,25 +47,40 @@
 
 ## 安装
 
-需要 **Python 3.8+**，以及一个你自己已登录的账号（在控制台里扫码添加）。
+需要 **Python 3.8+**，不装任何第三方包；另需要一个你自己已登录的账号（控制台里扫码添加）。
+能不能开箱跑起来，取决于本机有没有可用的**出票通道**——这一点按平台差别很大：
 
-### Windows
-
-```bat
-run.bat
-```
-
-### macOS / Linux
-
-```sh
-./run.sh start
-```
+| 平台 | 状态 | 出票通道 |
+|---|---|---|
+| Android（arm64，Termux / PRoot） | 开箱可用 | `local`，包内自带 `tools/bionic_shim/*.so` |
+| Windows | 需先装官方 Windows 客户端 | `ctypes`，直接调客户端目录里的 `beacon_wrapper.dll` |
+| Linux **aarch64** | 可用 | `local`（与 Android 同一套 .so） |
+| Linux **x86_64** | 需自备 qemu | `qemu`，要装 `qemu-user-static` 和一个 aarch64 sysroot |
+| macOS | **暂不支持** | 无（没有客户端 DLL，也没有 qemu-user 这条路） |
 
 ### Android（Termux / PRoot）
 
 ```sh
 sh run.sh start
 ```
+
+### Windows
+
+先在机器上装好官方 Windows 客户端（提供 `beacon_wrapper.dll`），然后：
+
+```bat
+run.bat
+```
+
+### Linux
+
+- aarch64：`sh run.sh start` 即可。
+- x86_64：宿主加载不了 aarch64 的 `.so`，需要 `qemu-aarch64-static` 与一个 aarch64 的 sysroot，
+  然后在 `config.json` 里填 `qemu_bin`、`qemu_rootfs`（部署细节见 `docs/`）。这不是开箱可用的路径。
+
+### macOS
+
+暂不支持。控制台能起来，但请求会在出票这步失败——没有可用通道。
 
 启动后打开 <http://127.0.0.1:8088/>。首次启动会在 `data/` 下建库并生成本地缓存。
 
