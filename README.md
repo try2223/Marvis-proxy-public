@@ -1,442 +1,183 @@
 # 马维斯反代（marvis-proxy）
 
-把马维斯 App 账号里的对话模型和文生图，包装成本机可用的 **OpenAI / Anthropic 兼容接口**。
-Python 标准库实现，不需要 pip 装任何包，默认只听 `127.0.0.1`。
+把马维斯账号里的对话与文生图能力，包装成本机可用的 **OpenAI / Anthropic 兼容接口**。
+纯 Python 标准库实现，不装任何第三方包，默认只监听 `127.0.0.1`。
 
-**同一份代码同时支持 PC 与手机（Android / Termux / PRoot）**。
-
-> ⚠️ **当前状态（2026-11-27）**：聊天口 `/v1/chat/completions` 上游全线 `403 / 4100404`。
-> 已排除的假设、剩下的主假设、随时可跑的复现脚本、以及「App 为什么不受影响」的取证，
-> 全在 [`docs/03-风控攻坚-4100404.md`](docs/03-风控攻坚-4100404.md)。
-> 换到 PC 上继续时先读这一份；要在 PC 上跑起来看 [`docs/08-运维-部署-交接.md`](docs/08-运维-部署-交接.md)。
-
-打开 <http://127.0.0.1:8088/> 就是 Web 控制台：账号池、用量、模型、接线、密钥、路由图都在里面，
-命令行也全部能用
+同一份代码同时支持 Windows、macOS/Linux、Android（Termux / PRoot）。
+启动后打开 <http://127.0.0.1:8088/> 就是 Web 控制台。
 
 ---
 
-## 首次使用：点这三个文件
+## 功能
+
+| 能力 | 说明 |
+|---|---|
+| 对话 | `/v1/chat/completions`：流式与非流式、多轮、tools / function calling、推理字段 |
+| Anthropic 兼容 | `/v1/messages`、`/v1/messages/count_tokens`，可直接接 Claude 风格客户端 |
+| 模型清单 | `/v1/models`：对外名字、上下文与输出上限、能力标记 |
+| 文生图 | `/v1/images/generations`：同步或异步，支持正方形与非正方形尺寸，结果落到本地文件 |
+| 多账号池 | 加号、启用/禁用、并发上限、冷却与自动重试、粘性会话 |
+| 用量统计 | 请求量、token、消耗点数、延迟分位，按天 / 模型 / 账号切分 |
+| Web 控制台 | 概览、账号池、用量、Agent（智能体 + 模型）、密钥、日志 |
+| 文本护栏 | `sanitize.json` 里的规则，热加载，用来改写会被上游拒绝的固定句式 |
+| 全本地 | 配置、数据库、日志、生成的文件都在本机，不外发 |
+
+---
+
+## 实现方式
+
+| 层 | 位置 | 做什么 |
+|---|---|---|
+| 入口 | `serve.py` | 单进程 `ThreadingHTTPServer`，路由、鉴权、静态文件 |
+| 协议翻译 | `api/` | OpenAI / Anthropic 请求 ↔ 上游请求，SSE 流式透传，错误码归一 |
+| 上游适配 | `cap/` | 对话、生图、登录态、余额、运行时组件加载（按平台选择可用实现） |
+| 基础设施 | `core/` | 账号池调度、SQLite 存储、任务队列、备份、版本号 |
+| 控制台 | `console/static/` | 普通 ES module + 一份 CSS，不打包、不构建、无依赖 |
+| 工具 | `tools/` | 自检、验收、备份、管理命令行、生图 MCP、移动端运行时资产 |
+
+几个实现上的取舍：
+
+- **只用标准库**：`http.server` + `threading` + `sqlite3` + `urllib`，拷过去就能跑，不用建虚拟环境。
+- **单进程多线程**：账号池在内存里排队，SQLite 用 WAL，写操作串行；没有 Redis / 消息队列。
+- **流式直通**：上游 SSE 边收边转，不在中间攒整段，首字延迟基本等于上游首字延迟。
+- **前端零构建**：改一行 CSS 刷新就生效，不需要 node / npm。
+- **状态都在本地**：`data/marvis.db` 一张库管账号、用量、任务、密钥；备份就是拷这个文件。
+
+---
+
+## 安装
+
+需要 **Python 3.8+**，以及一个你自己已登录的账号（在控制台里扫码添加）。
 
 ### Windows
 
-| 顺序 | 文件 | 作用 |
-|---|---|---|
-| 1 | `tools\extract_marvis_dll.py` | 从已装的客户端里提取出票用的 DLL 到 `native\`。**只需一次** |
-| 2 | `run.bat` | 启动服务（前台，`Ctrl+C` 停） |
-| 3 | `run.bat status` | 看出票通道和账号池是否正常 |
-
 ```bat
-python tools\extract_marvis_dll.py
 run.bat
 ```
 
-### Android / Termux
+### macOS / Linux
 
-| 顺序 | 文件 | 作用 |
-|---|---|---|
-| 1 | `run.sh` | 启动服务。出票用的 `.so` 已随仓库放在 `tools/bionic_shim/` |
+```sh
+./run.sh start
+```
+
+### Android（Termux / PRoot）
 
 ```sh
 sh run.sh start
 ```
 
-**也可以完全不用仓库里的 `.so`**：如果你已经在这台手机上装了马维斯 App，可以直接从
-App 里取出它自带的 `libqimei.so` 来用，效果一样，而且不需要 root：
+启动后打开 <http://127.0.0.1:8088/>。首次启动会在 `data/` 下建库并生成本地缓存。
 
-```sh
-# 1) 找到 App 的安装位置并拷出 .so（不需要 root）
-PKG=com.tencent.android.marvis
-APK=$(pm path "$PKG" | sed 's/^package://')
-cp "$APK" /data/local/tmp/m.apk
-
-# 2) 解出 arm64 的 libqimei.so
-mkdir -p /data/local/tmp/q && cd /data/local/tmp/q
-unzip -o /data/local/tmp/m.apk 'lib/arm64-v8a/*' >/dev/null
-
-# 3) 放进一个落在真实文件系统上的目录（不要放 /sdcard）
-mkdir -p ~/.marvis-shim
-cp lib/arm64-v8a/libqimei.so ~/.marvis-shim/libqimei_patched.so
-```
-
-> 文件名**必须**是 `libqimei_patched.so`——代码按这个名字去找（`cap/uskey_local.py`）。
-> 在真机 Termux 里它其实没被「打补丁」，只是沿用这个文件名；名字对不上就只会
-> 一直报「缺少 libqimei_patched.so 或 libjni_stub.so」。
-
-然后指定目录启动：
-
-```sh
-MARVIS_SHIM_DIR=~/.marvis-shim sh run.sh start
-```
-
-> **在真机 Termux 里**，`libqimei.so` 中间不需要打补丁——Termux 用的就是 bionic，
-> 和 App 自己的运行环境一致。仓库里那个 `libqimei_patched.so` 是给 **PRoot / 桌面 Linux**
-> 这类 **glibc** 环境用的（`patch_versym.py` 把符号版本号抹平，glibc 加载器才肯接受）。
->
-> 要在 glibc 环境（PRoot）里用你自己提取的那一份，就生成一份打过补丁的：
->
-> ```sh
-> python3 tools/bionic_shim/patch_versym.py \
->     lib/arm64-v8a/libqimei.so \
->     ~/.marvis-shim/libqimei_patched.so --platform bionic
-> ```
->
-> 其余四个垫片（`libc.so` / `libm.so` / `libdl.so` / `libandroid.so`）由
-> `tools/bionic_shim/build.sh` 用 gcc 现场编出来，内容是空的，不是腾讯的二进制。
-
----
-
-## 命令行
-
-### `run.bat`（Windows）
+常用命令：
 
 | 命令 | 作用 |
 |---|---|
-| `run.bat` | 前台启动（默认 `127.0.0.1:8088`，`Ctrl+C` 停） |
-| `run.bat bg` | 后台启动，日志追加到 `logs\serve.log` |
-| `run.bat status` | 看状态 + `/health` |
-| `run.bat log 100` | 看最近 100 行日志 |
-| `run.bat stop` | 停止 |
-| `run.bat accept fast` | 验收：key 覆盖 + 模型列表（约 5 秒） |
-| `run.bat accept` | 验收全量：再加 2 个模型与一张生图 |
-| `backup.bat` | 立即备份到 `backups\` |
+| `run.bat` / `./run.sh start` | 前台启动（`Ctrl+C` 停） |
+| `run.bat status` / `./run.sh status` | 看服务与账号池状态 |
+| `run.bat stop` / `./run.sh stop` | 停掉后台进程 |
+| `python tools/selfcheck.py` | 自检：静态检查 + 本地接口 + 运行时状态 |
 
-解释器优先找 `py -3`，找不到回退 `python`（要求 ≥ 3.8）。
+---
 
-### `run.sh`（POSIX）
+## 快速上手
 
-参数与 `run.bat` 一一对应：
+1. 启动服务，打开控制台。
+2. **账号池 → ＋加号**：用客户端扫二维码登录你自己的账号。
+3. **密钥 → 新建 key**：填名字（必填）和备注，生成后把全文复制走。
+4. 在任意 OpenAI / Anthropic 兼容客户端里填 Base URL 与这把 key。
 
 ```sh
-sh run.sh start|bg|stop|status|log|shim|autostart
+# OpenAI 协议
+curl http://127.0.0.1:8088/v1/chat/completions \
+  -H "Authorization: Bearer mvk_你的key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-1-flash-261017","messages":[{"role":"user","content":"你好"}]}'
+
+# Anthropic 协议
+curl http://127.0.0.1:8088/v1/messages \
+  -H "x-api-key: mvk_你的key" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-sonnet-4-5","max_tokens":256,"messages":[{"role":"user","content":"你好"}]}'
 ```
 
-### 工具
-
-| 命令 | 作用 |
-|---|---|
-| `python tools\selfcheck.py` | 自检，输出 `PASS / WARN / FAIL` 计数（需先备好 key 和数据，见下） |
-| `python tools\extract_marvis_dll.py --list` | 只列出找到的客户端安装目录，不复制 |
-| `python tools\qimei36_fetch.py` | 手动取一次设备指纹并缓存 |
-| `python tools\qimei36_fetch.py --log` | 只扫本机客户端数据（不需要 Node.js） |
-| `python tools\admin.py help` | 管理命令行（加号、API Key、账号池），见下 |
-| `python tools\task_tail.py` | 看最近生图任务（`--limit 50 --state failed` 筛失败） |
-| `python tools\wire_selftest.py` | 接线的离线自测：4 个 agent × 各形态配置 → apply → rollback → 逐字节比对 |
-
-Windows 上跑自检如果报 `UnicodeEncodeError`，先 `set PYTHONIOENCODING=utf-8`。
-
-**自检前先把 key 放进 `data\client_keys.txt`**，否则 B/C 段所有带 key 的用例都会报 401：
-
-```bat
-:: Windows
-mkdir data 2>nul
-echo mvk_你的key> data\client_keys.txt
-python tools\selfcheck.py
-```
+生成图片：
 
 ```sh
-# Android / Termux
-mkdir -p data
-echo "mvk_你的key" > data/client_keys.txt
-python tools/selfcheck.py
+curl http://127.0.0.1:8088/v1/images/generations \
+  -H "Authorization: Bearer mvk_你的key" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"一只橘猫坐在窗台上，写实风格","size":"768x512","wait":true}'
 ```
 
-（`data/` 不入版本管理，所以自检也要等 `run` 至少启动过一次、`data\marvis.db` 已经建好再看，否则 D 段会显示「跳过」。）
-
----
-
-## 加号
-
-启动后必须先加号，否则对话请求回 `503 no_account`。**加号就是把你客户端的登录态
-导进来**，本项目不提供任何绕过登录的办法。
-
-```bat
-python tools\admin.py login start
-```
-
-会打印一个授权链接，例如：
-
-```
-====================================================================
-  在手机浏览器里打开这个链接，登录并授权：
-
-  https://graph.qq.com/oauth2.0/authorize?response_type=code&client_id=...
-
-  state : 50f752f6
-  注意  : 本链接约 5 分钟有效，别重复点 start（会换 state）
-====================================================================
-```
-
-**流程**：
-
-| 步骤 | 做什么 |
-|---|---|
-| 1 | 手机浏览器打开上面那个链接 |
-| 2 | 登录你的账号 → 授权 |
-| 3 | 授权后页面会跳转，**复制落地页的整段内容**（JSON 正文优先，没有就复制地址栏整条 URL） |
-| 4 | 回到命令行执行 `login exchange` 把这段内容贴回去 |
-
-```bat
-python tools\admin.py login exchange --text "<刚复制的整段内容>"
-```
-
-成功会打印 `加号成功：id=1 openid=ABC8CD… token_len=… refresh=True`，后面跟一个探测结果。
-
-微信登录加 `--type WX`：
-
-```bat
-python tools\admin.py login start --type WX
-```
-
-> 微信链接同机浏览器通常会要求「用微信打开」，所以要把链接发到另一台设备扫码。
-
-### 账号管理
-
-```bat
-python tools\admin.py accounts          :: 看账号池（id / 状态 / 成功失败数 / 并发）
-python tools\admin.py account 3 probe   :: 探测某个账号还能不能用
-python tools\admin.py account 3 refresh :: 手动续期
-python tools\admin.py account 3 disable :: 停用（enable 恢复，delete 删除）
-```
-
----
-
-## 创建 API Key
-
-服务默认**只监听 `127.0.0.1`，不校验 key**（本机谁都能用）。一旦你创建了第一个启用的
-key，`/v1/*` 就变成必须带 key 才能访问。
-
-```bat
-python tools\admin.py key new --note "我的笔电"
-```
-
-输出：
-
-```
-====================================================================
-  新 API Key（明文只显示这一次，立刻保存）：
-  mvk_0123456789abcdef0123456789abcdef0123456789abcdef
-====================================================================
-```
-
-> 库里存的是 **sha256 + 一份明文**（明文只给本机面板/命令行复制用，方便在别处粘贴）。
-> 不想留明文，删掉这把 key 重建即可；服务端校验始终只用 sha256。
-
-管理已有 key（`<id>` 是列表里的 12 位前缀，可只写前几位）：
-
-```bat
-python tools\admin.py key list
-python tools\admin.py key disable a1b2c3d4e5f6
-python tools\admin.py key enable  a1b2c3d4e5f6
-python tools\admin.py key delete  a1b2c3d4e5f6
-```
-
----
-
-## 客户端怎么接
-
-创建 key 之后，在任意支持 OpenAI 协议的客户端里填：
-
-| 项 | 值 |
-|---|---|
-| Base URL（OpenAI 协议） | `http://127.0.0.1:8088/v1` |
-| Base URL（Anthropic 协议） | `http://127.0.0.1:8088` |
-| API Key | 上一步 `key new` 打出来的 `mvk_...` |
-
-用 `curl` 验证：
-
-```bat
-curl http://127.0.0.1:8088/v1/models -H "Authorization: Bearer mvk_..."
-```
-
-也可以用 `X-API-Key: mvk_...` 头，两种都认。
-
-> 还没创建任何 key 时，带任意字符串（甚至不带）都能访问，方便先跑起来。
-
-
----
-
-## 一键接线（把本机 agent 指到本网关）
-
-不用手工改配置文件：`/v1/wire/*` 会替你改好，改之前把原文件存到 `wire-backup/`，
-随时能一键回滚。控制台「接线」页就是这套接口的图形版。
-
-| agent | 改的配置文件 |
-|---|---|
-| Claude Code | `~/.claude/settings.json` |
-| Codex | `~/.codex/config.toml` |
-| DSH | `~/.dsh/profiles/<profile>/cordis.patch.yml` |
-| zcode | 它自己的 `provider_config.json` |
-
-装上哪个改哪个，没装就跳过并在 `not_installed` 里列出来。
-
-```bat
-:: 看装了哪些、现在接没接
-curl -s http://127.0.0.1:8088/v1/wire/agents
-
-:: 接线（写文件）
-curl -s -X POST http://127.0.0.1:8088/v1/wire/apply -H "Content-Type: application/json" ^
-  -d "{\"model\":\"claude-sonnet-4-5\"}"
-
-:: 回滚
-curl -s -X POST http://127.0.0.1:8088/v1/wire/rollback -H "Content-Type: application/json" -d "{}"
-```
-
-三点要知道的：
-
-- **写进配置的 key**：请求体不给 `key` 时，服务端会自己发一把**接入钥匙**（`mkx_` 开头）
-  写进去。它是库里的一把真 key，agent 能直接拿它说话；它不出现在「密钥」页，也不用管，
-  删了下次接线会重新发一把。想指定某一把（比如为了能单独停掉某个工具的对话），
-  在请求体里加 `"key": "mvk_..."`。
-- **多 profile 的 DSH**：机器上有好几个 `~/.dsh/profiles/*` 时会按 `cordis.patch.yml` 的
-  修改时间挑最近的那个，并把选择依据写进返回的 `warnings`。想指定就在请求体里加
-  `"profile": "desktop"`。
-- **改错了**：`/v1/wire/rollback` 按 `wire-backup/` 里的原件逐字节还原，不是「猜着改回去」。
-
----
-
-## 控制台
-
-`console/static/` 是一个不打包、不构建、没有依赖的静态页（普通 ES module + 一份 CSS），
-浏览器打开 <http://127.0.0.1:8088/> 就是它。
-
-| 页面 | 看什么 |
-|---|---|
-| 概览 | 链路是否健康、池子还剩多少、刚才慢在哪；路由图与请求流水也在这页 |
-| 账号池 | 加号、一键探测、续期、禁用、删除（每个号可单独填备注） |
-| 用量 | 请求量、消耗点数、延迟分位，按天 / 模型 / 账号切，生图也算进去 |
-| Agent · 智能体 | 每张工具卡上「一键配置 / 还原」：把这个工具的模型、能力、思考强度一次配好 |
-| Agent · 模型 | 客户端真正看到的清单 + 「探测槽位」看每个槽位实际路由到的真实模型 |
-| 密钥 | 弹窗新建（名字 + 备注）、列表只显示掩码、需要时点复制取全文 |
-| 日志 | 服务日志、看门狗记录、清理与备份时间 |
-
-管理令牌存在浏览器 `localStorage` 的 `marvis.admin_token`（侧栏底部可填）。`admin_token`
-为空时服务端本机免鉴权，填不填都能用；一旦设了就要填，否则除 `/health` 和 `/v1/models`
-之外的接口都会 401。
-
----
-
-## 依赖
-
-| 层面 | 需要什么 | 谁来准备 |
-|---|---|---|
-| 主程序运行 | Python 3.8+ 标准库 | 无额外依赖 |
-| 出票（换 API Key） | PC `beacon_wrapper.dll`<br>手机 `tools/bionic_shim/*.so`（已随包） | PC 用 `tools\extract_marvis_dll.py` 一次性提取 |
-| 设备指纹 / 应用标识 | 无需任何东西 | 首次启动自动读取 |
-
-设备指纹 `qimei36` 由 `cap/autoconfig.py` 扫本机客户端数据文件取得（约 0.2 秒），应用标识
-`appKey` 是应用级常量（所有人相同，已写在代码里）。**两者都不需要 Node.js**，只有在扫不到
-`qimei36` 时才会尝试走 Node.js 现算；没有 Node 也不影响使用，手填一次即可。
-
----
-
-## 目录
-
-```
-serve.py              HTTP 入口 + 路由
-run.bat / run.sh      启动壳（Windows / POSIX），参数一一对应
-backup.bat / .sh      备份壳
-watchdog.sh           POSIX 看门狗
-config.json           主配置
-models.json           模型映射
-sanitize.json         脱敏规则
-
-api/                  协议翻译 + 管理接口（openai / anthropic / admin / keys / wire）
-core/                 基础设施（pool 账号调度 / store / tasks / backup）
-cap/                  上游协议（chat / image / login / guard / device / wallet /
-                      uskey 出票调度 / uskey_local / uskey_pure / autoconfig）
-console/static/       控制台前端（index.html + console.css + 7 个页面模块，不打包不构建）
-tools/                工具集（自检、验收、备份、管理、提取 DLL、取指纹、抓包解析、
-                      生图 MCP、bionic_shim 手机出票资产）
-capture/              抓包投放位（故意为空）
-data/ logs/ backups/ native/    运行时数据与本地资产（不入版本管理）
-```
+`size` 可以写 `1024`（正方形，走白名单）或 `1024x768`（非正方形，每边 256–2048，长短边不超过 3:1）。
+`wait: false` 时返回任务 id，用 `/v1/images/tasks/<id>` 查进度。
 
 ---
 
 ## 配置
 
-`config.json` 所有项都有默认值，不填也能跑。常用的几项：
+`config.json` 每一项都有默认值，不填也能跑。常用的几项：
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `host` | `127.0.0.1` | 监听地址，局域网访问填 `0.0.0.0` |
+| `host` | `127.0.0.1` | 监听地址，局域网共享填 `0.0.0.0` |
 | `port` | `8088` | 端口 |
-| `uskey_backend` | `auto` | 出票通道 |
-| `uskey_mint` | `true` | 是否真出票 |
-| `send_marvis_ext` | `true` | 是否发送设备指纹头 |
-| `marvis_qimei36` | `""` | 手填设备指纹（留空则自动获取） |
-| `image_sizes` | `[512,768,1024,1280]` | 正方形生图允许的边长白名单 |
-| `image_prompt_hints` | `true` | 把尺寸与张数拼进提示词（上游只认文字，不认参数） |
+| `data_dir` | `data` | 数据库、日志、生成文件的位置 |
+| `admin_token` | `""` | 管理令牌；留空时本机免鉴权 |
+| `image_sizes` | `[512,768,1024,1280]` | 正方形生图允许的边长 |
+| `image_prompt_hints` | `true` | 把尺寸与张数拼进提示词 |
+| `usage_keep_days` | `90` | 用量明细保留天数 |
 
-环境变量优先级高于配置文件：
-
-| 变量 | 作用 |
-|---|---|
-| `MARVIS_PORT` / `MARVIS_DATA_DIR` | 覆盖 `port` / `data_dir` |
-| `MARVIS_CTX_GETTER_RVA` | 出票函数偏移（一般不用动，自动探测） |
-| `MARVIS_QIMEI_APPKEY` | QIMEI 应用标识 |
-| `QIMEI_NODE` | 指定 node 可执行文件路径 |
-
----
-
-## 出票通道
-
-`uskey_backend: "auto"` 时按下面顺序依次尝试，第一个成功即用：
-
-| 顺序 | 通道 | 平台 | 需要什么 | 耗时 |
-|---|---|---|---|---|
-| 1 | `ctypes` | Windows | `native/beacon_wrapper.dll` | 约 0.33 ms |
-| 2 | `local` | Android | `tools/bionic_shim/*.so`（已随包） | 约 0.4 ms |
-| 3 | `pure` | 任意 | 纯 Python（**公开版为骨架，不含实现**） | 约 3.5 ms |
-| 4 | `node` | 任意 | `beacon_napi.node` | — |
-
-`run.bat status` 会打印类似：
-
-```
-detail      : {'ctypes': True, 'pure': False, 'node': False, 'local': False}
-选中 backend: ctypes
-```
-
-> **`pure` 为空是正常的。** 这一档是「连客户端都没有时的兜底」，需要票据的完整生成算法
-> 和若干固定常量，那部分不随本仓库分发。想自己实现可在 `cap/uskey_pure.py` 里
-> 补 `mint_ticket()`。**但通常你不需要它**：Windows 用 `ctypes`，Android 用 `local`。
+环境变量优先级高于配置文件：`MARVIS_PORT`、`MARVIS_DATA_DIR` 等，见 `config.json` 顶部注释。
 
 ---
 
 ## 常见问题
 
-| 现象 | 原因 / 解决 |
-|---|---|
-| `503 no_account` | 没加号 |
-| `403` + `4100404` | 上游风控。依次查：①`data/qimei36.txt` 是否真实值 ②`run.bat status` 看 `ctypes`/`local` 是否 `True` ③账号是否过期 |
-| `403` + `5104002` | 上游 RPC 依赖失败 |
-| `ctypes: False` + `win32-native not found` | 没找到客户端，跑 `python tools\extract_marvis_dll.py` |
-| `ctypes: False` + `beacon_init rc=...` | DLL 与客户端版本不匹配 |
-| `pure: False` | 正常，公开版不含实现 |
-| 端口被占用 | `run.bat stop`，或改 `port` / 设 `MARVIS_PORT` |
-| `UnicodeEncodeError` | `set PYTHONIOENCODING=utf-8` |
-| 手机 `.so` 加载失败 | `/sdcard` 是 FUSE 文件系统，`.so` 在里面 `dlopen` 会报 `failed to map segment from shared object`。`run.sh` 会自动拷到真实文件系统再加载 |
+**控制台打不开 / 端口被占用**
+换 `port`，或 `run.bat stop` 之后重开；`run.bat status` 会显示当前监听。
+
+**401 缺少或无效的 API Key**
+建过至少一把启用的 key 之后，`/v1/*` 就必须带 key。客户端里填 `Authorization: Bearer mvk_...`
+（Anthropic 协议是 `x-api-key`）。
+
+**接口报 4xx / 429**
+上游偶发限流或过载时，服务会按账号池里的冷却策略换号重试；控制台「概览」能看到当前冷却的账号。
+如果所有账号都在冷却，等冷却结束再试。
+
+**账号被上游限制后多久恢复**
+观察到的规律是：第一次大约要等 24 小时，再次发生可能要 48 小时左右，中间偶尔会有短暂可用的窗口。
+这只是使用中的观察，不代表固定规则，也不保证；账号池里多放几个号比等恢复更实际。
+
+**生图很慢**
+上游出图本身通常 50–80 秒，模型侧不设更短的超时；`wait: true` 会一直等到出图或超时（默认 480 秒）。
+并发张数由 `image_workers` 控制。
+
+**生成的文件在哪**
+`data/files/`，通过 `/files/<名字>` 访问；`artifact_keep_days` 到期自动清理。
+
+**手机 / 容器里启动报缺少运行时文件**
+服务需要本机客户端提供的运行时组件；如果你所在的系统没有，跑 `run.bat status` 看它具体缺哪一项，
+控制台「日志」页也会写清楚。
+
+**数据怎么备份**
+`data/marvis.db` 就是全部状态；控制台「概览 → 备份」或 `python tools/backup_now.py` 会打一个带时间戳的包。
+恢复时停服务、换回 db 再启动。
 
 ---
 
 ## 贡献
 
-欢迎 PR。提交前请注意：
-
-- **不要提交 `data/` 下任何内容**（含设备指纹、密钥、数据库）
-- **不要提交 `native/` 下的 DLL**（上游二进制，且与账号绑定）
-- 跑一遍 `python tools\selfcheck.py`，确保没有新增 FAIL
+- 提 issue 请带上：平台、`/health` 输出、相关日志片段（注意抹掉 key 与账号信息）。
+- 改代码前先跑 `python tools/selfcheck.py` 和 `python tools/wire_selftest.py`，两个都绿了再提 PR。
+- 不要提交 `data/`、`logs/`、`backups/`、任何账号凭据或本地缓存。
+- 保持「只用标准库」这条线；引入第三方依赖的 PR 需要先讨论。
 
 ---
 
 ## 许可
 
-见 [LICENSE](LICENSE)
-
----
-
-## 关于文档
-
-本仓库只放代码、配置模板和用法。完整的逆向记录、风控攻坚过程、账号与设备指纹的实测数据
-**不在公开仓库里**（里面含真实标识符与攻击细节），需要时按你自己的环境重新探测。
-
+MIT，见 [LICENSE](LICENSE)。使用前请自行确认你所在地区的法律和上游服务的用户协议是否允许；
+使用本项目产生的一切后果由使用者自负。
