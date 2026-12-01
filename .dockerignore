@@ -1,0 +1,17 @@
+config.json
+data/
+logs/
+backups/
+*.tar.gz
+*.zip
+*.db
+.git/
+.github/
+__pycache__/
+*.log
+*.pyc
+docs/
+dev/
+capture/
+testdata/
+.tmp/

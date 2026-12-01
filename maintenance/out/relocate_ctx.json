@@ -1,0 +1,78 @@
+{
+ "dll": "E:\\Program Files\\Tencent\\Marvis\\Application\\1.60.3500.48\\win32-native\\beacon_wrapper.dll",
+ "version_dir": "1.60.3500.48",
+ "old_rva": 254768,
+ "new_rva": 254768,
+ "candidates": [
+  {
+   "rva": 254768,
+   "len": 51,
+   "note": "rax, [rip + 0x314d12]"
+  },
+  {
+   "rva": 350320,
+   "len": 51,
+   "note": "rax, [rip + 0x30bc72]"
+  },
+  {
+   "rva": 398018,
+   "len": 52,
+   "note": "rax, [rip + 0x300840]"
+  },
+  {
+   "rva": 511232,
+   "len": 51,
+   "note": "rax, [rip + 0x2d6422]"
+  },
+  {
+   "rva": 547120,
+   "len": 51,
+   "note": "rax, [rip + 0x2db7d2]"
+  },
+  {
+   "rva": 650112,
+   "len": 51,
+   "note": "rax, [rip + 0x2c27ea]"
+  },
+  {
+   "rva": 683744,
+   "len": 56,
+   "note": "rax, [rip + 0x2ac2b5]"
+  },
+  {
+   "rva": 684194,
+   "len": 52,
+   "note": "rax, [rip + 0x2bad58]"
+  },
+  {
+   "rva": 684320,
+   "len": 53,
+   "note": "rax, [rip + 0x2bad00]"
+  },
+  {
+   "rva": 705232,
+   "len": 51,
+   "note": "rax, [rip + 0x2b5ba2]"
+  },
+  {
+   "rva": 713744,
+   "len": 51,
+   "note": "rax, [rip + 0x2b3b62]"
+  },
+  {
+   "rva": 813842,
+   "len": 52,
+   "note": "rax, [rip + 0x29a8b0]"
+  },
+  {
+   "rva": 853808,
+   "len": 51,
+   "note": "rax, [rip + 0x282a92]"
+  },
+  {
+   "rva": 873458,
+   "len": 52,
+   "note": "rax, [rip + 0x27df90]"
+  }
+ ]
+}

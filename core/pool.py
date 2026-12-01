@@ -1,22 +1,20 @@
 # -*- coding: utf-8 -*-
-"""账号池：手动指定 + 可选加权轮询。
+"""账号池：只用「在岗号」，不轮换。
 
-两种模式（配置 ``account_mode``）：
-  · ``manual``（默认）：**服务端不轮换**，永远只用 ``active_account_id`` 指定的那个号；
-    401/403/429 都不自动换号，错误直接抛给调用方，要换号就在控制台点「切到此号」。
-    权重、冷却、会话粘性在手动模式下都不参与选号（只拦 status != active）。
-  · ``auto``：老行为——粘性 + 加权轮询 + 401 自动 failover。
+规则只有一条：所有请求都走 ``active_account_id`` 指定的那个号（没配过、或那个号
+已被删，就回落到最小 id 的 active 号）。要换号就在控制台「账号池」点「切到此号」。
 
-auto 模式的规则：
-  · 粘性键 = (client_key, session_id)；没有 session_id（生图）时退化成按 client_key 粘
-  · 权重：401 → 归零 + 冷却 60s；429/5xx → -20（下限 20）；成功 → +5（上限 100）
-  · 只有 401（4100403 登录态过期）算账号故障；模型不存在 4130001、生图 TASK_STATE_FAILED 都不扣分
+为什么不再有自动轮换：2026-12-02 按用户要求删掉 auto 模式（会话粘性 + 加权轮询 +
+401 自动 failover）。理由很直接——自动换号会把「这个号登录过期了」这类问题掩盖掉，
+日志里只剩一堆换号记录，人不知道到底哪台设备该重新登录。现在 401/403/429 都原样
+抛给调用方，由人决定切哪个号。
+
+并发限制仍然生效：单号最多 ``account_max_concurrency`` 个在途请求，打满就报 503
+（不换号）。
 """
 import json
 import os
-import random
 import threading
-import time
 
 from core.store import now
 
@@ -28,7 +26,6 @@ class Pool(object):
         self._lock = threading.Lock()          # 保护 refresh 单飞
         self._refreshing = set()                # openid
         self._inflight = {}                     # account_id -> 计数
-        self._throttle_streak = {}              # account_id -> 连续 429 次数（指数退避用）
 
     # ---------- 增删查 ----------
     def add_account(self, info, note=""):
@@ -96,19 +93,19 @@ class Pool(object):
         return out
 
     def counts(self):
-        """expired = 401 且续期也失败、必须人工重新加号的号（活着但干不了活，不能算 active）。"""
+        """expired = 登录态过期、必须人工重新加号的号。
+
+        ``cooling`` 恒为 0 —— 2026-12-02 删掉自动轮换后不再有「冷却」这个概念，
+        保留这个键是为了不让控制台旧代码读到 undefined。
+        """
         rows = self.all()
-        active = len([r for r in rows if r["status"] == "active" and r["cooldown_until"] <= now()])
-        return {"total": len(rows), "active": active,
-                "cooling": len([r for r in rows if r["cooldown_until"] > now()]),
+        return {"total": len(rows),
+                "active": len([r for r in rows if r["status"] == "active"]),
+                "cooling": 0,
                 "expired": len([r for r in rows if r["status"] == "expired"])}
 
     # ---------- 调度 ----------
     # ---- 手动模式：谁在岗由人决定，服务端不轮换 ----
-    def is_manual(self):
-        """``account_mode`` 缺省即 manual（用户要求：切换账号必须手点）。"""
-        return str(self.config.get("account_mode") or "manual").strip().lower() != "auto"
-
     def current_id(self):
         """当前在岗号：优先 ``active_account_id``，没配过就取最小 id 的 active 号。
 
@@ -138,7 +135,8 @@ class Pool(object):
     def _save_config(self, patch):
         """把几个键写回 config.json（临时文件 + os.replace，避免写一半断电把配置弄坏）。"""
         data_dir = self.config.get("data_dir") or "data"
-        path = os.path.join(os.path.dirname(os.path.abspath(data_dir)), "config.json")
+        from core.cfgpath import config_file
+        path = config_file(os.path.dirname(os.path.abspath(data_dir)), self.config)
         try:
             with open(path, encoding="utf-8-sig") as f:
                 raw = json.load(f)
@@ -158,44 +156,6 @@ class Pool(object):
             return None
         row = self.get(cid)
         return row if (row is not None and row["status"] == "active") else None
-
-    def _usable(self, row):
-        return row is not None and row["status"] == "active" and row["cooldown_until"] <= now() and row["weight"] > 0
-
-    def _revive_if_due(self, row):
-        """半开恢复：401 会把权重打成 0 并给 60s 冷却。冷却到期后如果不管它，
-        weight>0 的门槛会让这个号永远出不来（实测发现：60s 冷却形同虚设）。
-        所以到期第一次被扫到时抬到 cooldown_probe_weight（默认 20）试一把：
-        再成 → 每次 +5 慢慢回血；再 401 → 归零重新冷却。"""
-        if row is None or row["status"] != "active" or row["weight"] > 0 or row["cooldown_until"] > now():
-            return row
-        floor = int(self.config.get("cooldown_probe_weight") or 20)
-        self.store.x("UPDATE accounts SET weight=? WHERE id=? AND weight<=0", (floor, row["id"]))
-        return self.get(row["id"])
-
-    def _candidates(self, respect_limit=False):
-        """候选号：先把到期的 0 权重号复活，再过滤可用性与并发余量。"""
-        for r in self.all():
-            self._revive_if_due(r)
-        rows = [r for r in self.all() if self._usable(r)]
-        if respect_limit:
-            rows = [r for r in rows if not self._over_limit(r["id"])]
-        return rows
-
-    def _choose(self, rows):
-        """最小负载优先，同分按权重加权随机。
-
-        · 只有一号 → 直接给（没得选，权重不参与）
-        · 唯一最闲 → 直接给它（哪怕它权重低：别人都更忙）
-        · 多个并列最闲 → P(i) = w_i / Σw，把可靠性折进去，但不把降权号踢出去
-        """
-        if len(rows) == 1:
-            return rows[0]
-        least = min(self.inflight(r["id"]) for r in rows)
-        tied = [r for r in rows if self.inflight(r["id"]) == least]
-        if len(tied) == 1:
-            return tied[0]
-        return random.choices(tied, weights=[max(1, r["weight"]) for r in tied], k=1)[0]
 
     # ---- 并发计数：单号最多 account_max_concurrency 个在途请求 ----
     def inflight(self, acc_id):
@@ -223,126 +183,48 @@ class Pool(object):
         cap = int(self.config.get("account_max_concurrency") or 0)
         return cap > 0 and self.inflight(acc_id) >= cap
 
-    def _wait_free(self, acc, wait_sec):
-        """粘性号打满时，先等它腾出名额（等到了就继续用同一个号，上游 prompt 缓存不失效）。
-
-        返回可用行；等不到 / 该号彻底不可用 → None（交给普通调度）。
-        """
-        poll = max(0.02, float(self.config.get("sticky_wait_poll_ms") or 100) / 1000.0)
-        deadline = time.time() + max(0.0, wait_sec)
-        while time.time() < deadline:
-            time.sleep(min(poll, max(0.0, deadline - time.time())))
-            row = self._revive_if_due(self.get(acc["id"]))
-            if not self._usable(row):
-                return None
-            if not self._over_limit(row["id"]):
-                return row
-        return None
-
     def pick(self, client_key="", session_id=None, respect_limit=False, exclude=None):
-        """返回一条 accounts 行，或 None。respect_limit=True 时跳过已打满并发的号。
+        """返回在岗号那一行，或 None。
 
-        手动模式（默认）：只返回在岗号，``exclude`` 命中它就返回 None —— 也就是说
-        **绝不自动换号**，前端会拿到 401/403/429 的真实原因，由人去控制台点「切到此号」。
-
-        auto 模式的粘性规则：会话锁定的号可用但打满时，**先排队等它**（默认 1.2s），
-        等不到才换号；换号时不改写粘性绑定，下次仍回原来的号，避免缓存来回抖。
+        2026-12-02 起只有手动模式：永远是在岗号，不轮换、不粘性、不 failover。
+        ``respect_limit=True`` 且这个号并发打满时返回 None，由调用方报 503 让人处理。
+        ``exclude`` 只在历史上给 failover 用过，现在命中在岗号即返回 None（= 不换号）。
         """
-        if self.is_manual():
-            row = self._currently_designated()
-            if row is None:
-                return None
-            if exclude and int(row["id"]) == int(exclude):
-                return None
-            if respect_limit and self._over_limit(row["id"]):
-                return None
-            self._touch(row["id"])
-            return row
-
-        keep_binding = False
-        if session_id:
-            # 会话绑定有寿命：超过 session_ttl_days 的绑定当作不存在，重新分配（否则老会话永远粘死同一个号）
-            ttl_days = float(self.config.get("session_ttl_days") or 0)
-            if ttl_days > 0:
-                s = self.store.q1(
-                    "SELECT account_id FROM sessions WHERE key=? AND session_id=? AND at>?",
-                    (client_key or "", session_id, now() - ttl_days * 86400))
-            else:
-                s = self.store.q1("SELECT account_id FROM sessions WHERE key=? AND session_id=?",
-                                  (client_key or "", session_id))
-            if s and (not exclude or s["account_id"] != exclude):
-                acc = self._revive_if_due(self.get(s["account_id"]))
-                if self._usable(acc):
-                    if not (respect_limit and self._over_limit(acc["id"])):
-                        self._touch(acc["id"])
-                        return acc
-                    wait = float(self.config.get("sticky_wait_ms") or 0) / 1000.0
-                    if wait > 0:
-                        got = self._wait_free(acc, wait)
-                        if got is not None:
-                            self._touch(got["id"])
-                            return got
-                    keep_binding = True      # 没等到：临时借别的号，但不改绑定
-        rows = self._candidates(respect_limit)
-        if exclude:
-            # 401/质检失败后换号：把坏号排除掉，别原地打转
-            rows = [r for r in rows if r["id"] != exclude]
-        if not rows:
+        row = self._currently_designated()
+        if row is None:
             return None
-        acc = self._choose(rows)
-        if session_id and not keep_binding:
-            self.store.x(
-                "INSERT INTO sessions(key,session_id,account_id,at) VALUES(?,?,?,?) "
-                "ON CONFLICT(key,session_id) DO UPDATE SET account_id=excluded.account_id, at=excluded.at",
-                (client_key or "", session_id, acc["id"], now()))
-        self._touch(acc["id"])
-        return acc
+        if exclude and int(row["id"]) == int(exclude):
+            return None
+        if respect_limit and self._over_limit(row["id"]):
+            return None
+        self._touch(row["id"])
+        return row
 
     def _touch(self, account_id):
         self.store.x("UPDATE accounts SET last_used_at=? WHERE id=?", (now(), account_id))
 
-    # ---------- 反馈 ----------
+    # ---------- 反馈（只记次数，不参与选号） ----------
     def on_success(self, account_id):
-        self.store.x("UPDATE accounts SET weight=MIN(100, weight+5), ok_count=ok_count+1, fail_count=0 WHERE id=?",
-                     (account_id,))
-        self._throttle_streak.pop(account_id, None)
+        self.store.x("UPDATE accounts SET ok_count=ok_count+1, fail_count=0 WHERE id=?", (account_id,))
 
     def on_unauthorized(self, account_id):
-        cd = float(self.config.get("cooldown_seconds") or 60)
-        self.store.x("UPDATE accounts SET weight=0, cooldown_until=?, fail_count=fail_count+1 WHERE id=?",
-                     (now() + cd, account_id))
+        """401（登录态过期）：只记一次失败。不冷却、不降权、不换号——换号是人的事。"""
+        self.store.x("UPDATE accounts SET fail_count=fail_count+1 WHERE id=?", (account_id,))
 
     def on_throttled(self, account_id):
-        """429：不是号的错，是打太急。指数退避 30s→60s→…→1800s 封顶，并扣权重。
-
-        固定 60s 冷却在真·高并发下会「冷却到期立刻又被 429」，反而把权重磨到 20 出不来；
-        指数退避让连续被限流的号慢慢退到后面，同时不永久踢出池子。
-        """
-        base = float(self.config.get("throttle_cooldown_seconds") or 30)
-        cap = float(self.config.get("throttle_cooldown_max_seconds") or 1800)
-        n = int(self._throttle_streak.get(account_id, 0)) + 1
-        self._throttle_streak[account_id] = n
-        cd = min(base * (2 ** (n - 1)), cap)
-        self.store.x("UPDATE accounts SET weight=MAX(20, weight-20), cooldown_until=?,"
-                     " fail_count=fail_count+1 WHERE id=?",
-                     (now() + cd, account_id))
-        return cd
-
-    def throttle_streak(self, account_id):
-        return int(self._throttle_streak.get(account_id, 0))
+        """429：记一次失败。返回 0 表示不再有「冷却秒数」这个概念（调用方只用它写日志）。"""
+        self.store.x("UPDATE accounts SET fail_count=fail_count+1 WHERE id=?", (account_id,))
+        return 0
 
     def on_server_error(self, account_id):
-        self.store.x("UPDATE accounts SET weight=MAX(20, weight-20), fail_count=fail_count+1 WHERE id=?",
-                     (account_id,))
+        self.store.x("UPDATE accounts SET fail_count=fail_count+1 WHERE id=?", (account_id,))
 
     def set_status(self, account_id, status, note=None):
         """status: active / disabled / expired。note 给了就一起改（用于「需重新加号」这类说明）。"""
         if note is None:
-            self.store.x("UPDATE accounts SET status=?, weight=CASE WHEN ?='active' THEN 100 ELSE weight END,"
-                         " cooldown_until=0 WHERE id=?", (status, status, account_id))
+            self.store.x("UPDATE accounts SET status=? WHERE id=?", (status, account_id))
         else:
-            self.store.x("UPDATE accounts SET status=?, weight=CASE WHEN ?='active' THEN 100 ELSE weight END,"
-                         " cooldown_until=0, note=? WHERE id=?", (status, status, note, account_id))
+            self.store.x("UPDATE accounts SET status=?, note=? WHERE id=?", (status, note, account_id))
 
     def delete(self, account_id):
         self.store.x("DELETE FROM sessions WHERE account_id=?", (account_id,))

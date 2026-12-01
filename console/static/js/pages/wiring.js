@@ -7,7 +7,7 @@
    ============================================================ */
 
 import {
-  api, h, esc, toast, toastError, ledTag,
+  api, h, esc, toast, toastError, ledTag, fmtIsoShort,
 } from '../core.js';
 
 export default {
@@ -28,8 +28,7 @@ export default {
     const agents = agentsPayload.agents || [];
     const modelCount = agentsPayload.model_count || 0;
     /* 卡片上不再显示「当前模型 / 思考强度」：这两样已经由服务端一次写全，
-       摆出来只会让人以为还得自己挑。时间只留 月-日 时:分。 */
-    const fmtAt = (iso) => String(iso || '').slice(5, 16).replace('T', ' ');
+       摆出来只会让人以为还得自己挑。时间格式走 core.js 的 fmtIsoShort。 */
 
     /* 服务端 warnings 里混着「说明」和「真错误」。DSH 那条 profile 说明有大半行是
        推断依据，整句摊在卡片上是三行朱红字，看着像出事了 —— 这里把它压成
@@ -69,7 +68,7 @@ export default {
             <div class="agent-model">${wired
               ? `全部 ${modelCount} 个模型可用`
               : '<span class="muted">还没配置</span>'}</div>
-            ${a.applied ? `<div class="agent-path" style="margin-top:3px">${esc(fmtAt(a.applied.at))}</div>` : ''}
+            ${a.applied ? `<div class="agent-path" style="margin-top:3px">${esc(fmtIsoShort(a.applied.at))}</div>` : ''}
           </div>
 
           <div>

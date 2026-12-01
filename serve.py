@@ -154,6 +154,17 @@ def setup_logging():
         fh = open(LOG_PATH, "a", encoding="utf-8", errors="replace", buffering=1)
     except Exception:
         return ""
+    # 启动器（run.sh / systemd / docker）常常已经把 stdout 重定向到同一个日志文件了。
+    # 那种情况下再套一层 _Tee 就会「自己写一份 + 控制台那份也进同一个文件」= 每行两份。
+    # 判断依据是文件身份（dev+ino），不是路径字符串：软链、相对路径、`>>` 都靠得住。
+    try:
+        a, b = os.fstat(fh.fileno()), os.fstat(sys.stdout.fileno())
+        same = (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    except (OSError, ValueError, AttributeError):
+        same = False
+    if same:
+        fh.close()
+        return LOG_PATH
     sys.stdout = _Tee(sys.stdout, fh)
     sys.stderr = _Tee(sys.stderr, fh)
     return LOG_PATH
@@ -239,7 +250,8 @@ def provider_block(ctx, full=False):
 
 
 def load_config():
-    path = os.path.join(ROOT, "config.json")
+    from core.cfgpath import config_file
+    path = config_file(ROOT)
     cfg = {}
     if os.path.isfile(path):
         # utf-8-sig：Windows 记事本 / PowerShell 存 UTF-8 会带 BOM，
@@ -259,6 +271,8 @@ def load_config():
     if not os.path.isabs(data_dir):
         data_dir = os.path.join(ROOT, data_dir)
     cfg["data_dir"] = data_dir
+    # 记住「这次实际读的是哪个文件」：回写配置的各处都按它来，不再各自推路径
+    cfg["config_path"] = path
     return cfg
 
 
@@ -1108,7 +1122,11 @@ def main():
         from cap import autoconfig
         _ac = autoconfig.ensure(cfg, ctx)
         if _ac["wrote"]:
-            print("已自动写入 %s -> %s" % (", ".join(_ac["wrote"]), ctx["data_dir"]))
+            _cfg_path = cfg.get("config_path") or os.path.join(ROOT, "config.json")
+            print("已自动写入 %s -> %s" % (", ".join(_ac["wrote"]), _cfg_path))
+        if _ac.get("removed"):
+            print("已把旧缓存 %s 里的指纹迁进 config.json 并删除该文件（今后只存 config.json 一处）"
+                  % _ac["removed"])
         # appKey 要说清来路：内置值和探测值对用户的意义完全不同 —— 内置值是所有人
         # 共用的常量，上游一换就全体失效，用户得知道该去哪儿改。
         _src = _ac.get("appkey_source")
@@ -1151,6 +1169,13 @@ def main():
     start_backup_thread(ctx)
     print("marvis-proxy listening http://%s:%s  data=%s" % (cfg["host"], cfg["port"], cfg["data_dir"]))
     print("log -> %s（超过 %d MB 滚动成 serve.log.1）" % (log_path or "(落盘失败，只打到屏幕)", LOG_MAX // (1024 * 1024)))
+    # 设备指纹的用法提醒（终端里红色；写进日志时不着色）
+    _tip = ("提示：qimei36 可以换设备用，但同一时间只能一台在用；"
+            "多台同时用会被风控（403 / 4100404）。")
+    if sys.stdout.isatty():
+        print("\033[31m%s\033[0m" % _tip)
+    else:
+        print(_tip)
     def _on_signal(signum, _frame):
         print("收到信号 %d，开始优雅退出（在跑的生图任务会标 interrupted）" % signum)
         try:

@@ -683,6 +683,42 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .notice.is-warn { border-left-color: var(--amber); background: var(--amber-soft); color: var(--ink); }
 .notice.is-good { border-left-color: var(--teal); background: var(--teal-soft); color: var(--ink); }
 .notice strong { font-weight: 600; color: var(--ink); }
+/* 概览里的设备提示：一条浅底 + 左侧琥珀色的提示条（要看得见，但不当错误） */
+.dev-tip {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 2px 0 2px;
+  padding: 11px 14px 11px 12px;
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--vermilion);
+  border-radius: var(--r-sm);
+  background: var(--vermilion-soft);
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+.dev-tip::before {
+  content: "提示";
+  flex: 0 0 auto;
+  margin-top: 2px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--vermilion);
+  color: var(--paper-raised);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.6;
+  letter-spacing: .06em;
+}
+.dev-tip b { color: var(--vermilion); font-weight: 600; white-space: nowrap; }
+@media (max-width: 560px) {
+  /* 窄屏改成上下两段：窄列里横排会把正文挤成三行 */
+  .dev-tip { flex-direction: column; font-size: 12px; padding: 10px 12px; gap: 6px; }
+  .dev-tip::before { margin-top: 0; }
+  /* 窄屏下这句加粗太长（≥334px），不许 nowrap，否则 360 宽会顶出页面 */
+  .dev-tip b { white-space: normal; }
+}
 
 /* 告警组：多条并列时，细节缩进到第二行，不跟标题挤在一行 */
 .alerts { display: flex; flex-direction: column; gap: 8px; }

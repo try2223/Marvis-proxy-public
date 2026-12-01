@@ -41,23 +41,13 @@ CLIENT_OS_VERSION = "Windows-10-10.0.19045"
 CLIENT_USKEY_BYTES = 393
 LEGACY_USKEY_BYTES = 376
 
-QIMEI36_CACHE = "qimei36.txt"
-
-
 def _qimei36(config, ctx):
-    """取真 QIMEI36：config.marvis_qimei36 > <data_dir>/qimei36.txt > 空。"""
-    v = ((config or {}).get("marvis_qimei36") or "").strip()
-    if v:
-        return v
-    base = (ctx or {}).get("data_dir") or (config or {}).get("data_dir")
-    if not base:
-        base = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
-    p = os.path.join(base, QIMEI36_CACHE)
-    try:
-        with open(p, encoding="utf-8") as f:
-            v = f.read().strip()
-    except Exception:
-        return ""
+    """取真 QIMEI36。唯一存放位置是 config.json 的 marvis_qimei36（2026-12-01 收敛）。
+
+    以前还会读 <data_dir>/qimei36.txt；那个文件已经废弃，启动时由
+    cap/autoconfig.py 迁移进 config.json 并删掉，避免两个来源互相打脸。
+    """
+    return ((config or {}).get("marvis_qimei36") or "").strip()
     return v if len(v) == 36 else ""
 
 
@@ -86,7 +76,7 @@ def marvis_ext(guid, req_scene=1, task_type="user", profile=None,
 
     nbytes = int(cfg.get("marvis_uskey_bytes") or CLIENT_USKEY_BYTES)
     ext = {}
-    # 账号级指纹优先；空则回退全局 config.marvis_qimei36 / data/qimei36.txt
+    # 账号级指纹优先；空则回退全局 config.json 的 marvis_qimei36
     q36 = (qimei or "").strip() or _qimei36(cfg, ctx)
     if q36:
         ext["qimei36"] = q36

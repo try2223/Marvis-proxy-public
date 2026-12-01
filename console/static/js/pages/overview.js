@@ -5,7 +5,7 @@
    ============================================================ */
 
 import {
-  api, h, esc, fmtInt, fmtPct, fmtTok, fmtPts, fmtPtsNum, ptsCell,
+  api, h, esc, accSeqMap, accIdOf, seqNo, fmtInt, fmtPct, fmtTok, fmtPts, fmtPtsNum, ptsCell,
   countUp,
 } from '../core.js';
 import { estimateBuckets, fmtMoney, priceNote } from '../pricing.js';
@@ -53,6 +53,7 @@ export default {
 
     const counts = acc && acc.counts ? acc.counts : { total: 0, active: 0, cooling: 0, expired: 0 };
     const accList = (acc && acc.accounts) || [];
+    const accSeq = accSeqMap(accList);
 
     /* ---- 今日汇总（服务端算好）---- */
     const sums = (today && today.total) || { requests: 0, prompt: 0, completion: 0, cache: 0 };
@@ -90,6 +91,13 @@ export default {
           <button class="btn btn-ghost" id="risk-resume">立即恢复</button>
         </div>`));
     }
+
+    /* ---- 块 0.5：设备提示（只提示，不判断） ---- */
+    root.appendChild(h(`
+      <p class="dev-tip">
+        <b>qimei36 可以换设备用，但同一时间只能一台在用。</b>
+        多台同时用会被风控（403 / 4100404）。换了机器，账号也要在这台机器上重新登录，不能直接搬。
+      </p>`));
 
     /* ---- 块 1：当前账号 + 输出速度 + 额度进度 ---- */
     root.appendChild(h(`
@@ -141,7 +149,7 @@ export default {
         <div class="readout">
           <span class="readout-label">账号</span>
           <span class="readout-value" data-count="${counts.total}" data-scale="1"><span class="rv-main">0</span><span class="readout-unit">个</span></span>
-          <span class="readout-note">在岗 ${fmtInt(counts.active)}${counts.cooling ? ' · 冷却 ' + fmtInt(counts.cooling) : ''}${counts.expired ? ' · 失效 ' + fmtInt(counts.expired) : ''}</span>
+          <span class="readout-note">在岗 ${fmtInt(counts.active)}${counts.expired ? ' · 失效 ' + fmtInt(counts.expired) : ''}</span>
         </div>
 
         <div class="readout">
@@ -182,11 +190,6 @@ export default {
     /* ---- 块 3：告警（有才显示） ---- */
     const alerts = [];
     const expiredList = accList.filter((a) => a.status === 'expired');
-    const coolingList = accList.filter((a) => a.cooldown > 0);
-    const expiringList = accList.filter((a) => a.days_left !== null && a.days_left !== undefined && a.days_left >= 0 && a.days_left < 4);
-    if (expiredList.length) alerts.push({ kind: 'bad', text: `${expiredList.length} 个号已失效，不再参与调度。`, detail: expiredList.map((a) => a.openid).join('、') });
-    if (expiringList.length) alerts.push({ kind: 'warn', text: `${expiringList.length} 个号 4 天内到期。`, detail: expiringList.map((a) => `${a.openid}（余 ${a.days_left} 天）`).join('、') });
-    if (coolingList.length) alerts.push({ kind: 'warn', text: `${coolingList.length} 个号正在冷却，等退避结束。`, detail: coolingList.map((a) => `${a.openid}（${a.cooldown}s）`).join('、') });
     if (counts.total > 0 && counts.active === 0) alerts.push({ kind: 'bad', text: '账号池里没有一个在岗的号，所有请求都会失败。', detail: '去「账号池」加号或启用被停用的账号。' });
     if (alerts.length) {
       root.appendChild(h(`<div class="alerts">${alerts.map((a) => `
@@ -220,8 +223,9 @@ export default {
         : (r.model || '');
       // 账号列：#1 / #2 这种序号；有备注的号把备注放悬停里
       const accNo = r.acc_no || '';
+      const shown = accNo ? seqNo(accSeq, accIdOf(accNo), accNo) : '';
       const accCell = accNo
-        ? `<span title="${esc(r.account || '')}">${esc(accNo)}</span>`
+        ? `<span title="${esc((r.account ? r.account + ' · ' : '') + '数据库 id ' + accIdOf(accNo))}">${esc(shown)}</span>`
         : '<span class="cell-mute">—</span>';
       return `<tr${bad ? ' class="is-hot"' : ''}>
         <td class="nowrap cell-mute">${esc(clock(r.at))}</td>

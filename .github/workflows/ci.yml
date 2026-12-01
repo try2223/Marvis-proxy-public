@@ -1,0 +1,270 @@
+name: ci
+
+# 目的：把「这份代码在别人的 Linux 上能不能跑起来」变成可复现的绿灯，而不是口头承诺。
+#
+# 四条链路，两个矩阵：
+#   docker  × {x86_64, arm64}  —— 容器里跑；x86_64 走 qemu 通道，arm64 走原生垫片
+#   native  × {x86_64, arm64}  —— 宿主机直跑，不装 docker；验证「普通 Linux 机器」可行
+# 另加一个不挑架构的 scripts job：脚本语法 + 部署回归 + 只读自检。
+#
+# 不需要任何密钥：出票自检（mint_uk）是本地计算，不联网、不登录；
+# 设备指纹用一段假的 36 位十六进制，只是为了让「通道是否就绪」这一判定成立。
+on:
+  push:
+    paths:
+      - "deploy/**"
+      - "tools/bionic_shim/**"
+      - "tools/qemu/**"
+      - "run.sh"
+      - "serve.py"
+      - "core/cfgpath.py"
+      - ".github/workflows/ci.yml"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------- 脚本与回归
+  scripts:
+    name: 脚本与部署回归（与架构无关）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 语法检查
+        run: |
+          sh -n run.sh
+          sh -n deploy/docker/entrypoint.sh
+          sh -n deploy/linux/install.sh
+          sh -n deploy/linux/make_tarball.sh
+          sh -n deploy/linux/setup_qemu.sh
+          sh -n deploy/remote_test.sh
+
+      - name: 部署回归（假仓库，26 项）
+        run: |
+          if [ -f dev/tests/deploy_test.sh ]; then
+            sh dev/tests/deploy_test.sh
+          else
+            echo "仓库里没有 dev/，跳过回归（发布包里请用 deploy/remote_test.sh）"
+          fi
+
+      - name: install.sh --check 不得改动工作区
+        run: |
+          sh deploy/linux/install.sh --check
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::--check 改动了工作区："
+            git status --porcelain
+            exit 1
+          fi
+
+      - name: 文件体检
+        run: python3 deploy/check.py
+
+  # ---------------------------------------------------------------- 真镜像
+  docker:
+    name: 镜像 · ${{ matrix.arch }}（${{ matrix.chan }} 通道）
+    needs: scripts
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            chan: qemu
+            ticket: 268
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            chan: local
+            ticket: 332
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 文件体检（同时确认本机架构）
+        run: |
+          uname -m
+          python3 deploy/check.py
+
+      - name: 构建镜像
+        run: docker build -f deploy/docker/Dockerfile -t marvis-proxy:ci-${{ matrix.arch }} .
+
+      - name: 起容器（假指纹只用于让通道就绪）
+        run: |
+          mkdir -p data logs
+          sudo chown -R 10001:10001 data logs
+          docker run -d --name mp \
+            --user 10001:10001 \
+            -p 127.0.0.1:8088:8088 \
+            -e MARVIS_QIMEI36=0123456789abcdef0123456789abcdef \
+            -v "$PWD/data:/app/data" \
+            -v "$PWD/logs:/app/logs" \
+            marvis-proxy:ci-${{ matrix.arch }}
+
+      - name: 等 /health，并确认通道是 ${{ matrix.chan }}
+        run: |
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:8088/health -o /tmp/health.json; then break; fi
+            sleep 1
+          done
+          cat /tmp/health.json
+          python3 - "${{ matrix.chan }}" <<'PY'
+          import json, sys
+          want = sys.argv[1]
+          d = json.load(open("/tmp/health.json"))
+          assert d["ok"] is True, d
+          u = d["uskey"]
+          print("backend=%s ok=%s" % (u.get("backend"), u.get("ok")))
+          # 这一条正是本 CI 要守的：x86_64 必须自动选到 qemu，aarch64 必须走原生垫片
+          assert u.get("backend") == want, "backend 应为 %r，实际 %r" % (want, u.get("backend"))
+          assert u.get("ok") is True, "出票通道未就绪：%r" % u
+          PY
+
+      - name: 启动日志里必须有 qemu 自检通过（仅 qemu 通道）
+        if: matrix.chan == 'qemu'
+        run: docker logs mp 2>&1 | tee /tmp/mp.log | grep -q "qemu 自检通过"
+
+      - name: /v1/models（不需要上游）
+        run: |
+          curl -fsS http://127.0.0.1:8088/v1/models | python3 -c 'import json,sys
+          d = json.load(sys.stdin)["data"]
+          assert d, "模型清单为空"
+          print("models:", len(d))'
+
+      - name: 控制台静态资源
+        run: |
+          curl -fsS -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8088/console/
+          curl -fsS http://127.0.0.1:8088/console/css/console.css | head -c 40
+
+      - name: 失败时打印容器日志
+        if: failure()
+        run: docker logs mp 2>&1 | tail -80 || true
+
+      - name: 清理
+        if: always()
+        run: docker rm -f mp || true
+
+  # ---------------------------------------------------------------- 宿主机直跑
+  native:
+    name: 原生 · ${{ matrix.arch }}（${{ matrix.chan }} 通道，无 docker）
+    needs: scripts
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            chan: qemu
+            ticket: 268
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            chan: local
+            ticket: 332
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境信息与文件体检
+        run: |
+          uname -a
+          python3 -V
+          getconf GNU_LIBC_VERSION || true
+          ls -l /proc/sys/fs/binfmt_misc/ 2>/dev/null | head -3 || echo "（没有 binfmt_misc，不影响：我们自带静态 qemu）"
+          python3 deploy/check.py
+
+      - name: 起服务（入口脚本，和用户手里那条命令一致）
+        run: |
+          nohup env MARVIS_HOST=127.0.0.1 MARVIS_PORT=8088 \
+            sh deploy/docker/entrypoint.sh > /tmp/serve.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8088/health -o /tmp/health.json 2>/dev/null; then break; fi
+            sleep 2
+          done
+          tail -20 /tmp/serve.log
+          cat /tmp/health.json
+          python3 - "${{ matrix.chan }}" <<'PY'
+          import json, sys
+          want = sys.argv[1]
+          d = json.load(open("/tmp/health.json"))
+          assert d["ok"] is True, d
+          u = d["uskey"]
+          print("backend=%s ok=%s selected=%s" % (u.get("backend"), u.get("ok"), u.get("selected")))
+          assert u.get("backend") == want, "backend 应为 %r，实际 %r" % (want, u.get("backend"))
+          assert u.get("ok") is True, u
+          c = json.load(open("config.json")) if __import__("os").path.exists("config.json") else {}
+          for k in ("uskey_backend", "qemu_bin", "qemu_rootfs", "shim_dir"):
+              print("%s=%r" % (k, c.get(k)))
+          PY
+
+      - name: 控制台与模型清单
+        run: |
+          curl -fsS -o /dev/null -w "console=%{http_code}\n" http://127.0.0.1:8088/console/
+          curl -fsS http://127.0.0.1:8088/v1/models | python3 -c 'import json,sys
+          d = json.load(sys.stdin)["data"]
+          assert d
+          print("models:", len(d))'
+
+      - name: 独立出一张票（不经过服务，直接验通道）
+        run: |
+          python3 - "${{ matrix.chan }}" "${{ matrix.ticket }}" <<'PY'
+          import json, os, subprocess, sys
+          chan, minchars = sys.argv[1], int(sys.argv[2])
+          shim = "tools/bionic_shim"
+          if chan == "qemu":
+              cfg = json.load(open("config.json"))
+              qbin, qroot = cfg["qemu_bin"], cfg["qemu_rootfs"]
+              out = subprocess.run([qbin, "-L", qroot, "./mint_uk", "bus_info=1"],
+                                   cwd=shim, capture_output=True, text=True, timeout=90)
+              text = (out.stdout or "") + (out.stderr or "")
+              print(text[-400:])
+              assert out.returncode == 0, "qemu 退出码 %d" % out.returncode
+              j = json.loads(text[text.index("{"):text.index("}") + 1])
+              assert j.get("ok") is True, j
+              chars = j.get("chars") or 0
+          else:
+              sys.path.insert(0, os.getcwd())
+              from cap import uskey_local
+              t = uskey_local.mint("bus_info=1", guid="0123456789abcdef0123456789abcdef")
+              chars = len(t) if isinstance(t, str) else 0
+              print("ticket=%d 字符 head=%s" % (chars, t[:22] if chars else t))
+              assert chars > 2, "mint 失败返回 %r（-2 = 缺 guid）" % (t,)
+          print("ticket_chars=%d" % chars)
+          assert chars >= minchars, "票据 %d 字符，少于预期 %d" % (chars, minchars)
+          PY
+
+      - name: 部署回归
+        run: |
+          if [ -f dev/tests/deploy_test.sh ]; then
+            sh dev/tests/deploy_test.sh
+          else
+            echo "没有 dev/，跳过"
+          fi
+
+      - name: 收尾（日志 + 杀进程）
+        if: always()
+        run: |
+          tail -40 /tmp/serve.log || true
+          if [ -f serve.pid ]; then kill "$(cat serve.pid)" 2>/dev/null || true; fi
+          # 不用 pkill -f：这条命令自己的命令行里就含那个模式，会把自己杀掉。
+          # 改为按 argv 精确匹配（/proc/<pid>/cmdline）。
+          python3 - <<'PY' || true
+          import os, signal
+          want = [b"python3", b"-u", b"serve.py"]
+          for pid in filter(str.isdigit, os.listdir("/proc")):
+              try:
+                  with open("/proc/%s/cmdline" % pid, "rb") as f:
+                      argv = f.read().split(b"\0")
+                  if argv[:3] == want:
+                      os.kill(int(pid), signal.SIGTERM)
+                      print("killed", pid)
+              except OSError:
+                  pass
+          PY

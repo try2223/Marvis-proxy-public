@@ -1,0 +1,46 @@
+# /etc/systemd/system/marvis-proxy.service
+# 安装后：systemctl daemon-reload && systemctl enable --now marvis-proxy
+# 看日志：journalctl -u marvis-proxy -f
+[Unit]
+Description=marvis-proxy (local OpenAI/Anthropic compatible gateway)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/marvis-proxy
+Environment=APP_DIR=/opt/marvis-proxy
+# 出票通道由入口脚本按架构自动选（arm64 → local；x86_64 → qemu）
+Environment=MARVIS_HOST=127.0.0.1
+Environment=MARVIS_PORT=8088
+# 首次启动需要设备指纹时可以在这里给（之后会写进 config.json 的 marvis_qimei36）：
+# Environment=MARVIS_QIMEI36=
+# 默认以 root 跑（要写 /opt/marvis-proxy/data）。想降权：
+#   useradd -r -s /usr/sbin/nologin marvis && chown -R marvis: /opt/marvis-proxy/{data,logs}
+#   然后取消下面两行的注释
+# User=marvis
+# Group=marvis
+ExecStart=/opt/marvis-proxy/deploy/docker/entrypoint.sh
+Restart=always
+RestartSec=3
+# 只监听 127.0.0.1，不要对公网开放；日志走 journal
+StandardOutput=journal
+StandardError=journal
+
+# ── 收窄权限：这些都可以按需删掉，删了不影响运行 ──────────────────────
+# 服务只需要写 data/ 与 logs/，其余文件系统全部只读
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/marvis-proxy/data /opt/marvis-proxy/logs
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# 若要连上游 HTTPS，保留网络；想更严可以加 IPAddressDeny / RestrictAddressFamilies
+# RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

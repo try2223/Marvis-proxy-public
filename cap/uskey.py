@@ -246,7 +246,8 @@ def _resolve_ctx_getter_rva():
         _CTX_GETTER_RVA = n
         return n
     try:
-        cfg = os.path.join(ROOT, "config.json")
+        from core.cfgpath import config_file
+        cfg = config_file(ROOT)
         if os.path.exists(cfg):
             import json
             with open(cfg, "r", encoding="utf-8") as f:
@@ -557,7 +558,8 @@ def backend():
         _BACKEND = env
         return env
     try:
-        cfg_path = os.path.join(ROOT, "config.json")
+        from core.cfgpath import config_file
+        cfg_path = config_file(ROOT)
         if os.path.exists(cfg_path):
             with open(cfg_path, encoding="utf-8") as f:
                 v = (json.load(f).get("uskey_backend") or "").strip().lower()

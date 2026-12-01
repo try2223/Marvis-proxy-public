@@ -6,6 +6,7 @@
 import {
   api, h, esc, fmtInt, fmtCompact, fmtMs, fmtPct, fmtWan, fmtTok, fmtPts, fmtPtsNum, ptsCell,
   areaChart, enableTips, sparkline, bars, mixChart, countUp, segmented, toastError,
+  accSeqMap, seqNo,
 } from '../core.js';
 
 const DAYS = [
@@ -125,7 +126,11 @@ export default {
       tableWrap.classList.add('is-loading');
       try {
         const q = days === 1 ? '&today=1' : '';
-        const r = await api.get(`/admin/usage?days=${days}&by=${by}${q}`);
+        const [r, accList] = await Promise.all([
+          api.get(`/admin/usage?days=${days}&by=${by}${q}`),
+          api.get('/admin/accounts').catch(() => null),
+        ]);
+        const accSeq = accSeqMap((accList && accList.accounts) || []);
         const items = r.items || [];
 
         const sum = items.reduce((s, it) => {
@@ -290,7 +295,8 @@ export default {
                 <tr>
                   ${span[i] ? `<td class="cell-strong nowrap" rowspan="${span[i]}">${esc(it.name)}</td>` : ''}
                   <td class="nowrap cell-mute">${it.acc_no
-                    ? `<span title="${esc(it.acc_gone ? '该账号已删除，这是历史用量' : (it.account || ''))}">${esc(it.acc_no)}${it.acc_gone ? '<i class="cell-gone">*</i>' : ''}</span>`
+                    ? `<span title="${esc(it.acc_gone ? '该账号已删除，这是历史用量（数据库 id ' + (it.account_id || '') + '）'
+                        : ((it.account ? it.account + ' · ' : '') + '数据库 id ' + (it.account_id || '')))}">${esc(it.acc_gone ? it.acc_no : seqNo(accSeq, it.account_id, it.acc_no))}${it.acc_gone ? '<i class="cell-gone">*</i>' : ''}</span>`
                     : '—'}</td>
                   <td class="r">${esc(fmtInt(it.requests))}</td>
                   <td class="r">${it.images ? esc(ptsCell(it)) : esc(fmtPtsNum(Math.round(it.spend || 0)))}</td>

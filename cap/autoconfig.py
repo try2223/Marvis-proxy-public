@@ -26,15 +26,14 @@
 
 没有任何外部依赖，只用标准库 + 本项目的 tools/。
 """
-import glob
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 
-# 缓存文件名（放在 data_dir 下）
+# 旧版 qimei36 缓存（data_dir 下）。2026-12-01 起不再写它：启动时若发现，
+# 就把值迁进 config.json 的 marvis_qimei36 再删掉，保证只有一个存放位置。
 QIMEI36_FILE = "qimei36.txt"
 APPKEY_FILE = "marvis_appkey.txt"
 
@@ -71,34 +70,14 @@ _NODE_HINTS = (
 )
 
 
-def _node_candidates():
-    """返回 node 候选路径列表（已展开变量，项目中自带的排在最前）。"""
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    out = [os.path.join(root, "tools", "node", "node.exe"),
-           os.path.join(root, "tools", "node", "bin", "node")]
-    for h in _NODE_HINTS:
-        if h:
-            out.append(os.path.expandvars(os.path.expanduser(h)))
-    return out
-
-
 def find_node():
-    """找 node 可执行文件。找不到返回 ""。"""
-    env = (os.environ.get("QIMEI_NODE") or "").strip()
-    if env and os.path.exists(env):
-        return env
-    p = shutil.which("node") or shutil.which("node.exe")
-    if p:
-        return p
-    for h in _node_candidates():
-        if os.path.exists(h):
-            return h
-        # 支持通配符（nvm / workbuddy 版本目录）
-        if "*" in h:
-            hits = sorted(glob.glob(h), reverse=True)
-            if hits:
-                return hits[0]
-    return ""
+    """找 node 可执行文件。找不到返回 ""。
+
+    实现在 core/nodebin.py —— 与 tools/qimei36_fetch.py 共用一份候选清单，
+    免得「服务能找到 node、脚本说找不到」。
+    """
+    from core.nodebin import find_node as _find
+    return _find(_NODE_HINTS)
 
 
 def _log(msg):
@@ -150,6 +129,36 @@ def _write(path, value):
         return True
     except Exception as e:
         _log("写入 %s 失败: %r" % (path, e))
+        return False
+
+
+def _config_path(config, ctx):
+    """config.json 的位置：走全工程唯一规则 core/cfgpath.config_file()。"""
+    from core.cfgpath import config_file
+    base = _data_dir(config, ctx)
+    root = os.path.dirname(os.path.abspath(base))
+    return config_file(root, config)
+
+
+def _persist_qimei36(config, ctx, value):
+    """把 qimei36 写回 config.json（临时文件 + os.replace，避免写一半把配置弄坏）。"""
+    path = _config_path(config, ctx)
+    try:
+        raw = {}
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8-sig") as f:
+                raw = json.load(f)
+        if (raw.get("marvis_qimei36") or "").strip() == value.strip():
+            return False          # 已经是这个值，不碰文件（免得每次启动都改 mtime）
+        raw["marvis_qimei36"] = value
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        _log("写入 %s 的 marvis_qimei36 失败: %r" % (path, e))
         return False
 
 
@@ -343,23 +352,33 @@ def ensure(config, ctx=None):
     base = _data_dir(config, ctx)
     result = {"qimei36": "", "appkey": "", "wrote": []}
 
-    # ---- qimei36：config 显式值优先
+    # ---- qimei36：唯一存放位置是 config.json 的 marvis_qimei36
     q36 = (config.get("marvis_qimei36") or "").strip()
+    legacy_path = os.path.join(base, QIMEI36_FILE)
+    legacy = ""
     if not q36:
-        cached = _read(os.path.join(base, QIMEI36_FILE))
-        if len(cached) == 36:
-            q36 = cached
+        # 老部署可能只在 data/qimei36.txt 里有值：先认它，再迁进 config.json
+        legacy = _read(legacy_path)
+        if len(legacy) == 36:
+            q36 = legacy
+            result["migrated"] = True
         else:
             # ① 先读客户端日志（不需要任何额外运行时）
             q36 = detect_qimei36_from_logs()
             # ② 日志里没有，再试 node 通道
             if not q36:
                 q36 = detect_qimei36_via_node()
-            if q36 and _write(os.path.join(base, QIMEI36_FILE), q36):
-                result["wrote"].append(QIMEI36_FILE)
     if q36:
-        # 写回 config，cap/device.py 的 _qimei36() 第一优先级就是它
         config["marvis_qimei36"] = q36
+        if _persist_qimei36(config, ctx, q36):
+            result["wrote"].append("config.json")
+        # 迁完就删，避免以后两个来源不一致
+        if os.path.isfile(legacy_path):
+            try:
+                os.remove(legacy_path)
+                result["removed"] = QIMEI36_FILE
+            except Exception as e:
+                _log("删除旧缓存 %s 失败: %r" % (legacy_path, e))
     else:
         _log("qimei36 未取得（不影响启动，请求可能被判风控）。三种补法：")
         _log("  1) 手动填 config.json 的 marvis_qimei36")

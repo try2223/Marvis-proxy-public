@@ -1,0 +1,41 @@
+# 用法（在仓库根目录）：
+#   docker compose -f deploy/docker/docker-compose.yml up -d --build
+#   看日志：docker compose -f deploy/docker/docker-compose.yml logs -f
+#
+# 只把端口发布到宿主 127.0.0.1，控制台仍然只在本机打开，不对外网暴露。
+services:
+  marvis-proxy:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: marvis-proxy:0.3.0
+    # x86_64 主机：保持注释，构建/运行 native amd64（容器内用 qemu 出票）
+    # arm64 主机：同样不用写；只有「x86_64 主机想跑 arm64 镜像」时才需要
+    #   platform: linux/arm64   （先执行 docker run --privileged --rm tonistiigi/binfmt --install arm64）
+    container_name: marvis-proxy
+    restart: unless-stopped
+    # 非 root 跑（镜像里的 marvis 用户，uid 10001）。宿主的 data/logs 也要归它，
+    # 否则容器写不进去：sudo chown -R 10001:10001 data logs
+    # 想用宿主的 uid：MARVIS_UID=$(id -u) MARVIS_GID=$(id -g) docker compose ... up -d
+    user: "${MARVIS_UID:-10001}:${MARVIS_GID:-10001}"
+    ports:
+      - "127.0.0.1:8088:8088"
+    volumes:
+      - ../../data:/app/data
+      - ../../logs:/app/logs
+    environment:
+      MARVIS_HOST: 0.0.0.0
+      MARVIS_PORT: "8088"
+      # 控制台管理口令。留空 = 容器内免鉴权（端口只发布到 127.0.0.1）
+      MARVIS_ADMIN_TOKEN: ""
+      # 本机设备指纹（你客户端里的那个 32 位十六进制值）。第一次起来必填，
+      # 之后写进 config.json 的 marvis_qimei36（唯一存放位置）就不再需要。
+      # MARVIS_QIMEI36: ""
+      # 想强制换通道时打开（默认 arm64→local，amd64→qemu）
+      # MARVIS_USKEY_BACKEND: ""
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8088/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 20s

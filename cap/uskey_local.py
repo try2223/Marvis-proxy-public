@@ -40,7 +40,8 @@ def _cfg_file_shim_dir():
         return _FILE_SHIM_DIR["v"]
     v = ""
     try:
-        with open(os.path.join(ROOT, "config.json")) as f:
+        from core.cfgpath import config_file
+        with open(config_file(ROOT)) as f:
             v = str((json.load(f) or {}).get("shim_dir") or "").strip()
     except Exception:
         v = ""
@@ -88,6 +89,29 @@ def _refresh_paths():
         JNI_PATH = os.path.join(d, "libjni_stub.so")
         _STATE.update(lib=None, stub=None, fn=0, env=0, err="")
     return SHIM_DIR
+
+
+def _where_looked():
+    """出票失败时把「找过哪些目录、各有什么」列出来——省得靠猜。
+
+    典型误配：把仓库里的 .so 只拷了一半到 /root/marvis-shim，或 shim_dir 指到空目录。
+    """
+    parts = []
+    for d in _CANDIDATE_DIRS + [_CFG_SHIM_DIR["v"], _cfg_file_shim_dir()]:
+        if not d:
+            continue
+        tag = "有" if os.path.exists(os.path.join(d, "libqimei_patched.so")) else "无"
+        if not os.path.isdir(d):
+            parts.append("%s 不存在" % d)
+        else:
+            parts.append("%s[%s]" % (d, tag))
+    # 去重，保持顺序
+    seen, uniq = set(), []
+    for x in parts:
+        if x not in seen:
+            seen.add(x)
+            uniq.append(x)
+    return ("找过：" + "、".join(uniq)) if uniq else "没有任何候选目录"
 
 
 def _base_addr(path):
@@ -155,7 +179,8 @@ def _load():
         return False
     _refresh_paths()
     if not (os.path.exists(LIB_PATH) and os.path.exists(JNI_PATH)):
-        _STATE["err"] = "缺少 libqimei_patched.so 或 libjni_stub.so（shim 目录 %s）" % SHIM_DIR
+        _STATE["err"] = "缺少 libqimei_patched.so 或 libjni_stub.so（shim 目录 %s；%s）" % (
+            SHIM_DIR, _where_looked())
         return False
     try:
         _ensure_ld_path()
@@ -187,21 +212,42 @@ def _load():
         return False
 
 
+_CFG_CACHE = {"mtime": -1.0, "value": ""}
+
+
+def _config_qimei36():
+    """从 ROOT/config.json 现读（按 mtime 缓存）。给没拿到 config 的调用方兜底。"""
+    from core.cfgpath import config_file
+    path = config_file(ROOT)
+    try:
+        mtime = os.path.getmtime(path)
+    except Exception:
+        return ""
+    if _CFG_CACHE["mtime"] == mtime:
+        return _CFG_CACHE["value"]
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            v = (json.load(f).get("marvis_qimei36") or "").strip()
+    except Exception:
+        v = ""
+    _CFG_CACHE["mtime"], _CFG_CACHE["value"] = mtime, v
+    return v
+
+
 def qimei36(config=None, ctx=None):
-    """真 QIMEI36：config.marvis_qimei36 > <data_dir>/qimei36.txt > 环境变量。"""
+    """真 QIMEI36：唯一存放位置是 config.json 的 marvis_qimei36。
+
+    取值顺序：调用方传入的 config → 环境变量 MARVIS_QIMEI36（临时覆盖，不落盘）
+    → 现读 ROOT/config.json。2026-12-01 起不再读 <data_dir>/qimei36.txt：
+    那个文件已废弃，启动时会被迁进 config.json 并删除，避免两个来源互相打脸。
+    """
     v = ((config or {}).get("marvis_qimei36") or "").strip()
     if v:
         return v
     env = (os.environ.get("MARVIS_QIMEI36") or "").strip()
     if env:
         return env
-    data_dir = ((config or {}).get("data_dir") or "data")
-    p = data_dir if os.path.isabs(data_dir) else os.path.join(ROOT, data_dir)
-    try:
-        with open(os.path.join(p, "qimei36.txt")) as f:
-            return f.read().strip()
-    except Exception:
-        return ""
+    return _config_qimei36()
 
 
 def available(config=None, ctx=None):

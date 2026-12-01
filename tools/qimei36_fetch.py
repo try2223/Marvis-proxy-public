@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""取本机真实 QIMEI36 并缓存到 data/qimei36.txt（给 cap/device.py 的设备指纹头用）。
+"""取本机真实 QIMEI36 并写入 config.json 的 marvis_qimei36（唯一存放位置）。
+
+2026-12-01 起不再写 data/qimei36.txt：那个文件已废弃，启动时会被迁进 config 并删除。
 
 QIMEI36 是设备级常量（同一台机器换 guid、换账号都不变），所以只需要取一次缓存起来。
 本机没有官方客户端时取不到 —— 那就保持空，MarvisExt 里就不发这个字段。
@@ -22,10 +24,8 @@ QIMEI36 是设备级常量（同一台机器换 guid、换账号都不变），�
   py -3 tools\\qimei36_fetch.py --node    # 只走 node 通道
 """
 import argparse
-import glob
 import json
 import os
-import shutil
 import subprocess
 import sys
 
@@ -33,7 +33,31 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 JS = os.path.join(ROOT, "tools", "qimei36.js")
-CACHE = os.path.join(ROOT, "data", "qimei36.txt")
+
+
+def _config_file():
+    from core.cfgpath import config_file
+    return config_file(ROOT)
+
+
+def read_config():
+    try:
+        with open(_config_file(), encoding="utf-8-sig") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def write_config_qimei(value):
+    """把指纹写回 config.json（临时文件 + os.replace）。"""
+    cfg = read_config()
+    cfg["marvis_qimei36"] = value
+    cfg_path = _config_file()
+    tmp = cfg_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, cfg_path)
 
 NODE_HINTS = [
     r"%LOCALAPPDATA%\Programs\nodejs\node.exe",
@@ -42,23 +66,13 @@ NODE_HINTS = [
 
 
 def find_node():
-    env = os.environ.get("QIMEI_NODE")
-    if env and os.path.exists(env):
-        return env
-    p = shutil.which("node") or shutil.which("node.exe")
-    if p:
-        return p
-    for h in NODE_HINTS:
-        h = os.path.expandvars(h)
-        if os.path.exists(h):
-            return h
-    for pat in (r"C:\Program Files\nodejs\node.exe",
-                "/usr/bin/node",
-                "/usr/local/bin/node"):
-        hits = glob.glob(pat)
-        if hits:
-            return hits[0]
-    return None
+    """找 node；返回路径或 None。
+
+    候选清单在 core/nodebin.py，和服务端 cap/autoconfig.py 共用一份（以前两处
+    各写一遍，Windows 上用 nvm 的机器会一边找到、一边找不到）。
+    """
+    from core.nodebin import find_node as _find
+    return _find(NODE_HINTS) or None
 
 
 def fetch_from_logs():
@@ -117,11 +131,8 @@ def main():
     a = ap.parse_args()
 
     if a.show:
-        v = ""
-        if os.path.exists(CACHE):
-            with open(CACHE, encoding="utf-8") as f:
-                v = f.read().strip()
-        print("缓存 %s：%s" % (CACHE, v or "(空)"))
+        v = (read_config().get("marvis_qimei36") or "").strip()
+        print("config.json 的 marvis_qimei36：%s" % (v or "(空)"))
         return 0 if v else 1
 
     q36 = ""
@@ -154,11 +165,9 @@ def main():
         print("  3) 装个 Node.js 后重跑本脚本", file=sys.stderr)
         return 3
 
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(CACHE, "w", encoding="utf-8") as f:
-        f.write(q36 + "\n")
+    write_config_qimei(q36)
     print("QIMEI36 = %s" % q36)
-    print("已缓存到 %s（cap/device.py 会自动读取）" % CACHE)
+    print("已写入 %s 的 marvis_qimei36（唯一存放位置）" % _config_file())
     return 0
 
 

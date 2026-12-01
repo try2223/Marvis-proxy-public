@@ -374,12 +374,11 @@ def chat(ctx, body, client_key):
 
     acc = pool.pick(client_key, session_id, respect_limit=True)
     if acc is None:
-        if pool.is_manual():
-            cid = pool.current_id()
-            if cid:
-                raise ApiError(503, "在岗账号 #%d 当前不可用（已停用/已失效/并发打满）；"
-                                    "手动模式下不会自动换号，请在控制台「账号池」点切到此号"
-                               % cid, "current_account_unavailable", "service_unavailable")
+        cid = pool.current_id()
+        if cid:
+            raise ApiError(503, "在岗账号 #%d 当前不可用（已停用/已失效/并发打满）；"
+                                "不会自动换号，请在控制台「账号池」点切到此号"
+                           % cid, "current_account_unavailable", "service_unavailable")
             raise ApiError(503, "没有指定在岗账号，请先在控制台「账号池」选一个号",
                            "no_active_account", "service_unavailable")
         # 区分「没有号」和「号都在忙」：前者要用户去加号，后者让客户端退避重试
@@ -425,15 +424,6 @@ def chat(ctx, body, client_key):
                             if new_acc is not None:
                                 acc = new_acc
                                 continue
-                        alt = (None if pool.is_manual()
-                               else pool.pick(client_key, session_id, respect_limit=True, exclude=acc["id"]))
-                        if alt is not None and attempt < 3:
-                            sys.stderr.write("[failover] 账号 %s → %s（流式）\n" % (acc["id"], alt["id"]))
-                            sys.stderr.flush()
-                            pool.release(acc["id"])
-                            acc = alt
-                            pool.acquire(acc["id"])
-                            continue
                     if st == 403 and _code_of(raw_err) == "4100406" and grd_level < guard_cap.MAX_LEVEL:
                         grd_level += 1
                         guard_cap.note_fail()
@@ -492,8 +482,6 @@ def chat(ctx, body, client_key):
                                  % (delay, attempt, NET_RETRY_MAX - 1))
                 sys.stderr.flush()
                 time.sleep(delay)
-                if not pool.is_manual():
-                    acc = pool.pick(client_key, session_id, respect_limit=True) or acc
                 pool.acquire(acc["id"])
                 continue
             raise ApiError(502, "连接上游失败：%s" % e, "upstream_unreachable", "server_error")
@@ -544,22 +532,12 @@ def chat(ctx, body, client_key):
                 if new_acc is not None:
                     acc = new_acc
                     continue
-            # 续期失败：换一个号再打一次（多号池的意义就在这里），最多换 2 次
-            alt = (None if pool.is_manual()
-                   else pool.pick(client_key, session_id, respect_limit=True, exclude=acc["id"]))
-            if alt is not None and attempt < 3:
-                sys.stderr.write("[failover] 账号 %s → %s\n" % (acc["id"], alt["id"]))
-                sys.stderr.flush()
-                pool.release(acc["id"])
-                acc = alt
-                pool.acquire(acc["id"])
-                continue
         api, code, msg = _classify(ctx, acc, status, raw)
         if status == 401:
             pool.on_unauthorized(acc["id"])
         elif status == 429:
-            cd = pool.on_throttled(acc["id"])
-            sys.stderr.write("[throttle] 账号 %s 429 → 冷却 %ds\n" % (acc["id"], int(cd)))
+            pool.on_throttled(acc["id"])
+            sys.stderr.write("[throttle] 账号 %s 429（只记一次失败，不换号）\n" % (acc["id"],))
             sys.stderr.flush()
         elif status >= 500:
             pool.on_server_error(acc["id"])

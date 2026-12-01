@@ -1,13 +1,13 @@
 /* ============================================================
    pages/accounts.js —— 账号池
    一行一个号：左边身份 + 额度条（条在名字下面），中间今日用量与健康信息，右边操作。
-   号一多就折叠：正常的号压成一行（约 52px），有问题的（失效/冷却/权重归零/3 天内到期）
+   号一多就折叠：正常的号压成一行（约 52px），有问题的（失效/停用/3 天内到期）
    默认展开成完整版；列表头可「全部展开 / 全部收起」。
    ============================================================ */
 
 import {
   api, h, esc, fmtInt, fmtAgo, fmtTime, fmtPct, fmtTok, fmtPts,
-  ledTag, toast, toastError, copyBox, countUp,
+  ledTag, toast, toastError, copyBox, countUp, accSeqMap, seqNo,
 } from '../core.js';
 
 const STATE_KIND = { active: 'ok', disabled: 'warn', expired: 'bad' };
@@ -19,19 +19,16 @@ const MODE_KEY = 'acc-expand-mode';   // auto | all | none
 const AUTO_EXPAND_MAX = 6;
 let totalCount = 0;
 
-/* 有问题的号排前面：失效 → 冷却 → 权重归零 → 停用 → 正常；同组按 id */
+/* 有问题的号排前面：失效 → 停用 → 正常；同组按 id */
 function rank(a) {
   if (a.status === 'expired') return 0;
-  if (a.cooldown > 0) return 1;
-  if (a.status === 'active' && a.weight <= 0) return 2;
-  if (a.status === 'disabled') return 3;
-  return 4;
+  if (a.status === 'disabled') return 1;
+  return 2;
 }
 
 /* 需要人看一眼的号：这些默认展开，正常号默认折叠 */
 function isProblem(a) {
-  if (a.status === 'expired' || a.cooldown > 0) return true;
-  if (a.status === 'active' && a.weight <= 0) return true;
+  if (a.status !== 'active') return true;
   if (a.days_left !== null && a.days_left < 3) return true;
   return false;
 }
@@ -72,26 +69,22 @@ function metaHtml(a) {
       <span title="${esc(fmtTime(a.last_used))}">上次 ${esc(fmtAgo(a.last_used))}</span>
       <span>在途 ${esc(a.inflight)}</span>
       <span class="${expCls.trim()}">${esc(expText)}</span>
-      ${a.cooldown > 0 ? `<span class="is-warn">冷却 ${esc(a.cooldown)}s</span>` : ''}
       <span class="acc-note" data-slot="note" title="点击编辑备注" role="button" tabindex="0">备注 ${esc(a.note || '—')}</span>
     </div>`;
 }
 
-function rowHtml(a, open) {
+function rowHtml(a, open, seq) {
   const kind = STATE_KIND[a.status] || 'idle';
-  const stateText = a.status === 'active'
-    ? (a.weight > 0 ? '正常' : '权重归零')
-    : (STATE_LABEL[a.status] || a.status);
-  const tag = ledTag(stateText, kind === 'ok' && a.weight <= 0 ? 'warn' : kind);
+  const stateText = a.status === 'active' ? '正常' : (STATE_LABEL[a.status] || a.status);
+  const tag = ledTag(stateText, kind);
   const bad = a.status === 'expired' ? ' is-bad' : '';
 
   const idbox = `<div class="acc-idbox">
       <div class="acc-idline">
-        <span class="acc-id">#${a.id}</span>
+        <span class="acc-id" title="数据库 id ${esc(a.id)}">${esc(seqNo(seq, a.id, '#' + a.id))}</span>
         <span class="acc-oid" title="OpenID 前 6 位（脱敏）">${esc(a.openid || a.tail || '')}</span>
         ${a.current ? '<span class="acc-cur">使用中</span>' : ''}
         ${tag}
-        <span class="acc-weight">权重 ${esc(a.weight)}</span>
       </div>
     </div>`;
   /* 额度条独占一行、横贯整行（2026-11-29 用户要求「把进度条调长，字放条的下边」）：
@@ -152,9 +145,9 @@ export default {
       <div class="readout is-good"><span class="readout-label">正常</span>
         <span class="readout-value"><span class="rv-main">0</span><span class="readout-unit">个</span></span>
         <span class="readout-note" data-note="act">—</span></div>
-      <div class="readout"><span class="readout-label">冷却中</span>
-        <span class="readout-value"><span class="rv-main">0</span><span class="readout-unit">个</span></span>
-        <span class="readout-note" data-note="cool">—</span></div>
+      <div class="readout"><span class="readout-label">在岗</span>
+        <span class="readout-value"><span class="rv-main">—</span></span>
+        <span class="readout-note" data-note="cur">—</span></div>
       <div class="readout"><span class="readout-label">已失效</span>
         <span class="readout-value"><span class="rv-main">0</span><span class="readout-unit">个</span></span>
         <span class="readout-note" data-note="exp">—</span></div>
@@ -290,7 +283,6 @@ export default {
       const c = countsCache || {};
       const cells = strip.querySelectorAll('.rv-main');
       countUp(cells[0], c.active || 0, (v) => String(Math.round(v)));
-      countUp(cells[1], c.cooling || 0, (v) => String(Math.round(v)));
       countUp(cells[2], c.expired || 0, (v) => String(Math.round(v)));
       strip.children[0].classList.toggle('is-alert', (c.expired || 0) > 0);
       strip.children[2].classList.toggle('is-alert', (c.expired || 0) > 0);
@@ -298,13 +290,17 @@ export default {
       const notes = strip.querySelectorAll('[data-note]');
       const expiring = rows.filter((a) => a.days_left !== null && a.days_left >= 0 && a.days_left < 4);
       notes[0].textContent = `共 ${c.total || 0} 个号在池子里`;
-      notes[1].textContent = (c.cooling || 0) > 0 ? '退避结束后自动半开' : '当前没有号在退避';
+      /* 「在岗」这格放当前号：所有请求都走它（不再轮换） */
+      const curRow = rows.find((a) => a.current) || rows.find((a) => a.id === c.active_id) || null;
+      cells[1].textContent = curRow ? seqNo(accSeqMap(rows), curRow.id, '#' + curRow.id) : '—';
+      notes[1].textContent = curRow ? '所有请求都走这个号' : '没有可用的在岗号';
       notes[2].textContent = (c.expired || 0) > 0 ? '需重新授权才能恢复' : '没有失效的号';
       if (expiring.length) notes[3].textContent = `${expiring.length} 个号即将到期`;
 
       totalCount = rows.length;
       const sorted = rows.slice().sort((x, y) => rank(x) - rank(y) || x.id - y.id);
-      cardsWrap.innerHTML = sorted.map((a) => rowHtml(view(a), isOpen(a))).join('');
+      const seq = accSeqMap(rows);
+      cardsWrap.innerHTML = sorted.map((a) => rowHtml(view(a), isOpen(a), seq)).join('');
 
       const collapsed = sorted.filter((a) => !isOpen(a)).length;
       toggleAllBtn.textContent = collapsed > 0 ? `全部展开（${sorted.length - collapsed}/${sorted.length}）` : '全部收起';

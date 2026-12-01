@@ -151,6 +151,35 @@ export function fmtTime(ts) {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+/* 账号显示序号：只给界面看，和数据库 id 无关。
+   规则 = 当前在池的账号按 id 升序排第几（1..N）。新加的号自动排到末尾；
+   删掉一个号，它后面的号会前移一位。真实 id 留在 title 里，接口与日志照旧用 id。 */
+export function accSeqMap(list) {
+  const m = new Map();
+  (list || []).slice()
+    .sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0))
+    .forEach((a, i) => m.set(Number(a.id), i + 1));
+  return m;
+}
+
+/* 从后端给的 "#8" 里取出数字 id（trace 只回 acc_no，不回 account_id） */
+export function accIdOf(label) {
+  const m = String(label || '').match(/(\d+)/);
+  return m ? Number(m[1]) : 0;
+}
+
+export function seqNo(map, id, fallback) {
+  const n = map && map.get(Number(id));
+  return n ? '#' + n : (fallback || '');
+}
+
+export function fmtIsoShort(iso) {
+  /* 服务端给的是 "2026-11-30T18:37:50+0800" 这种带时区的字符串。
+     卡片上只留「11-30 18:37」，按字符串切，不转时区（它已经是本机时区）。
+     空值返回空串（调用方本来就只在有值时调用，别多出一个「—」）。 */
+  return String(iso || '').slice(5, 16).replace('T', ' ');
+}
+
 export function fmtAgo(ts) {
   if (!ts) return '从未';
   const d = Number(ts) * 1000 - Date.now();

@@ -22,6 +22,19 @@ class AdminError(Exception):
         self.message = message
 
 
+def _public_note(hint):
+    """账号备注是否该露给用户看。
+
+    "recon 实测链路取得的凭证"、"added by exchange-url" 这类是实现细节/取证痕迹，
+    外露只会让人以为这台机器在被谁用。只放行「人写的说明」，并截到 24 字以免撑坏表格。
+    用量明细与最近请求两处共用这一口径（原来是各写一遍同样的条件）。
+    """
+    h = (hint or "").strip().lower()
+    if not h or "recon" in h or "added by" in h:
+        return ""
+    return h[:24]
+
+
 # ---------------- 加号 ----------------
 def login_start(ctx, body=None):
     store = ctx["store"]
@@ -128,7 +141,7 @@ def accounts(ctx, body=None, detail=False):
         r["qimei36"] = q36
         r["qimei_short"] = (q36[:8] + "…") if q36 else ""
     out = {"ok": True, "counts": pool.counts(), "accounts": rows,
-           "account_mode": "manual" if pool.is_manual() else "auto",
+           "account_mode": "manual",
            "active_id": active_id}
     if not detail:
         return out
@@ -171,144 +184,61 @@ def accounts(ctx, body=None, detail=False):
 
 # ---------------- 路由视角 ----------------
 def routing(ctx):
-    """路由视角：此刻请求会被送到谁、凭什么送过去。
+    """路由视角：只有一个在岗号，不会轮换（2026-12-02 删掉自动轮换后重写）。
 
-    /admin/accounts 回答的是「账号有哪些」；这里回答的是调度器眼里的那张图：
-    候选集合、每个号的负载、最后一轮请求的实际落点、还有多少会话粘在它身上。
-
-    候选集合直接问池子（pool._candidates），和真实调度同一条路径——
-    所以这里列出来的号，就是真会被挑中的那些号，图上不会画出假候选。
+    回包保留 ``accounts`` / ``last_hop`` / ``totals`` 三个键，概览页只用到这些：
+    每个号的身份摘要、在途数、可用性，以及「最后一轮请求落在谁身上」。
+    以前那套「最小负载 + 权重加权 + 会话粘性」的概率计算整段删了——
+    既然不再轮换，算中签概率是假信息。
     """
     pool, config, store = ctx["pool"], ctx["config"], ctx["store"]
     cap = int(config.get("account_max_concurrency") or 0)
-    sticky_wait_ms = int(config.get("sticky_wait_ms") or 0)
-    session_ttl_days = float(config.get("session_ttl_days") or 0)
-
-    # 与 pool.pick() 同口径的候选集（含 0 权重号的半开复活、并发上限过滤）
-    try:
-        usable_ids = set(int(r["id"]) for r in pool._candidates(respect_limit=True))
-    except Exception:
-        usable_ids = set()
-
-    # 会话粘性：只统计条数，不外露 client_key / session_id
-    sticky = {}
-    try:
-        ttl_cut = now() - session_ttl_days * 86400 if session_ttl_days > 0 else 0
-        for row in store.q(
-                "SELECT account_id, COUNT(*) n FROM sessions WHERE at > ? GROUP BY account_id",
-                (ttl_cut,)):
-            sticky[int(row["account_id"])] = int(row["n"])
-    except Exception:
-        pass
-
-    # 近 15 分钟各账号承接的请求数——比瞬时 inflight 更能看出「谁在扛流量」。
-    # 负载条画这个；inflight 单独作为一个状态显示。
     window_sec = 15 * 60
-    share = {}
-    total_req = 0
+
+    # 近 15 分钟各号承接的请求数：看「谁在扛流量」
+    share, total_req = {}, 0
     try:
-        since2 = now() - window_sec
-        for row in store.q(
-                "SELECT account_id, COUNT(*) n FROM usage WHERE at > ? GROUP BY account_id",
-                (since2,)):
+        for row in store.q("SELECT account_id, COUNT(*) n FROM usage WHERE at > ? GROUP BY account_id",
+                           (now() - window_sec,)):
             n = int(row["n"])
             share[int(row["account_id"])] = n
             total_req += n
     except Exception:
         pass
 
-    # 判定链的真实状态：pool.pick 的顺序是 粘性 → 负载 → 权重。
-    # 这里算的是「一个不带 session_id 的新请求会落到谁」——
-    # 口径与 pool._choose 完全一致：先取在途最少的并列集，再按 max(1, weight) 加权。
-    # 概率 = 该号在这个并列集里的中签份额，是真值不是估计。
-    prob = {}
-    tied_ids = []
-    min_inflight = 0
-    try:
-        rows = pool._candidates(respect_limit=True)
-    except Exception:
-        rows = []
-    if rows:
-        min_inflight = min(pool.inflight(r["id"]) for r in rows)
-        tied = [r for r in rows if pool.inflight(r["id"]) == min_inflight]
-        tied_ids = [int(r["id"]) for r in tied]
-        wsum = sum(max(1, int(r["weight"] or 0)) for r in tied) or 1
-        for r in tied:
-            prob[int(r["id"])] = round(max(1, int(r["weight"] or 0)) * 100.0 / wsum, 1)
-
+    cur = pool.current_id()
     out = []
     for r in pool.masked():
         rid = int(r["id"])
         inflight = pool.inflight(rid)
-        usable = rid in usable_ids
         reqs = share.get(rid, 0)
-        traffic = round(reqs * 100.0 / total_req, 1) if total_req else 0.0
-
-        # 负载口径：在途 / 单号并发上限；上限没配就退回权重（0..100）。
-        if cap > 0:
-            load = round(min(100.0, inflight * 100.0 / cap), 1)
-            load_label = "%d / %d 在途" % (inflight, cap)
-        else:
-            load = float(r["weight"])
-            load_label = "权重 %d / 100" % r["weight"]
-
-        # 不可用的原因要说清楚：图上灰掉的号，得让人知道为什么灰。
-        # reason 是完整文案（进 title 提示），reason_short 是能塞进窄列的版本。
-        reason = ""
-        reason_short = ""
-        reason_kind = ""
         if r["status"] == "expired":
-            reason = r["expiry_warn"] or "已失效，需要重新加号"
-            reason_short = "已过期，需重新加号"
-            reason_kind = "失效"
+            reason, reason_short, kind = (r["expiry_warn"] or "已失效，需要重新加号"), "已过期，需重新加号", "失效"
         elif r["status"] == "disabled":
-            reason = "已停用"
-            reason_short = "已停用"
-            reason_kind = "停用"
-        elif r["cooldown"] > 0:
-            reason = "冷却中，%d 秒后复检" % r["cooldown"]
-            reason_short = "%d 秒后复检" % r["cooldown"]
-            reason_kind = "冷却"
+            reason, reason_short, kind = "已停用", "已停用", "停用"
         elif cap > 0 and inflight >= cap:
-            reason = "并发已满（%d / %d）" % (inflight, cap)
-            reason_short = "并发已满 %d/%d" % (inflight, cap)
-            reason_kind = "满载"
-        elif not usable and r["weight"] <= 0:
-            reason = "权重已归零，等待冷却复检"
-            reason_short = "权重归零，待复检"
-            reason_kind = "降权"
-
+            reason, reason_short, kind = ("并发已满（%d / %d）" % (inflight, cap),
+                                          "并发已满 %d/%d" % (inflight, cap), "满载")
+        else:
+            reason, reason_short, kind = "", "", ""
         out.append({
             "id": rid,
             "label": r["openid"],
             "note": r["note"],
             "status": r["status"],
-            "usable": usable,
+            "usable": rid == cur and r["status"] == "active" and not reason,
             "reason": reason,
             "reason_short": reason_short,
-            "reason_kind": reason_kind,
-            "cooldown": r["cooldown"],
-            "weight": r["weight"],
+            "reason_kind": kind,
             "inflight": inflight,
-            "capacity": cap,
-            "load": load,
-            "load_label": load_label,
-            "requests": reqs,
-            "traffic": traffic,
-            # 判定链第一步：会话粘性。这个号身上粘着几个会话？
-            "sticky": sticky.get(rid, 0),
-            # 判定链第二步：在途负载。它在并列集里吗？
-            "in_tied": rid in tied_ids,
-            "min_inflight": min_inflight,
-            # 判定链第三步：权重加权。它在这一轮的中签份额（%）。
-            "win_prob": prob.get(rid, 0.0),
+            "traffic": round(reqs * 100.0 / total_req, 1) if total_req else 0.0,
             "ok_count": r["ok_count"],
             "fail_count": r["fail_count"],
             "last_used": r["last_used"],
             "days_left": r["days_left"],
         })
 
-    # 最后一轮请求的实际落点：usage 表里有 account_id，能对上号。
+    # 最后一轮请求的实际落点
     last_hop = None
     try:
         row = store.q1(
@@ -318,16 +248,12 @@ def routing(ctx):
             " ORDER BY u.id DESC LIMIT 1")
         if row is not None:
             d = dict(row)
-            raw = (d.get("openid") or "")
-            last_hop = {
-                "at": d.get("at") or 0,
-                "model": d.get("model") or "",
-                "slot": d.get("slot") or "",
-                "status": d.get("status") or 0,
-                "ms": d.get("ms") or 0,
-                "account_id": int(d.get("account_id") or 0) or None,
-                "label": (raw[:6] + "…") if raw else "",
-            }
+            raw = d.get("openid") or ""
+            last_hop = {"at": d.get("at") or 0, "model": d.get("model") or "",
+                        "slot": d.get("slot") or "", "status": d.get("status") or 0,
+                        "ms": d.get("ms") or 0,
+                        "account_id": int(d.get("account_id") or 0) or None,
+                        "label": (raw[:6] + "…") if raw else ""}
     except Exception:
         pass
 
@@ -335,58 +261,22 @@ def routing(ctx):
         from api import wire as wire_api
         gateway = wire_api.base_url_of(ctx)
     except Exception:
-        gateway = "http://%s:%s/v1" % (config.get("host") or "127.0.0.1",
-                                        config.get("port") or 8088)
-
-    rules = [
-        "先挑在途请求最少的号；只有一个号可用时直接给它",
-        "并列最闲时按权重加权随机（401 归零冷却、429/5xx 扣 20、成功 +5）",
-    ]
-    if sticky_wait_ms > 0:
-        rules.append("同一会话粘同一个号；粘住的号打满时先等 %.1f 秒再换"
-                     % (sticky_wait_ms / 1000.0))
-    else:
-        rules.append("同一会话粘同一个号")
-
-    strategy = {
-        "id": "least-load",
-        "name": "最小负载优先",
-        "rules": rules,
-        "capacity": cap,
-        "sticky_wait_ms": sticky_wait_ms,
-        "session_ttl_days": session_ttl_days,
-        "probe_weight": int(config.get("cooldown_probe_weight") or 20),
-        # 判定链三步。页签切的是「看第几步」，不是切换策略——
-        # Marvis 只有一套调度，三步是它的固定顺序。
-        "chain": [
-            {
-                "id": "sticky",
-                "name": "会话粘性",
-                "desc": "同一会话固定回到原来那个号。粘住的号打满时先排队等 %.1f 秒，"
-                        "等不到才换号，且不改写绑定。"
-                        % (sticky_wait_ms / 1000.0),
-            },
-            {
-                "id": "load",
-                "name": "最小负载",
-                "desc": "先挑在途请求最少的号。只有一个号可用时直接给它。",
-            },
-            {
-                "id": "weight",
-                "name": "权重加权",
-                "desc": "并列最闲时按权重加权随机。401 归零冷却、429/5xx 扣 20、成功 +5。",
-            },
-        ],
-        "min_inflight": min_inflight,
-        "tied_count": len(tied_ids),
-    }
+        gateway = "http://%s:%s/v1" % (config.get("host") or "127.0.0.1", config.get("port") or 8088)
 
     return {
         "ok": True,
         "provider": config.get("provider_name") or "Marvis Proxy",
         "gateway": gateway,
-        "strategy": strategy,
+        "strategy": {
+            "id": "manual",
+            "name": "固定号（手动）",
+            "rules": ["所有请求都走「在岗」那个号（控制台「账号池」可切换）",
+                      "401/403/429 原样返回，不自动换号"],
+            "capacity": cap,
+            "chain": [],
+        },
         "accounts": out,
+        "active_id": cur,
         "last_hop": last_hop,
         "totals": {
             "total": len(out),
@@ -394,7 +284,6 @@ def routing(ctx):
             "inflight": pool.total_inflight(),
             "requests": total_req,
             "window_minutes": window_sec // 60,
-            "sessions": sum(sticky.values()),
         },
     }
 
@@ -495,7 +384,7 @@ def _probe_account(pool):
     rows = pool.all()
     if not rows:
         return None
-    cur = pool.current_id() if pool.is_manual() else None
+    cur = pool.current_id()
     if cur is not None:
         for r in rows:
             if r["id"] == cur and r["status"] == "active":
@@ -611,6 +500,15 @@ REPORT_BUCKETS = {
 }
 
 
+def _p95(vals):
+    """耗时 p95：vals 已按升序排好。空列表返回 0。
+
+    int(n*0.95) 对 n>=1 恒小于 n，所以不会越界；n=20 时取第 19 个元素（0 基），
+    与「最慢 5%」的直觉一致。四处都该用这一份，免得有人只改其中一处。
+    """
+    return vals[int(len(vals) * 0.95)] if vals else 0
+
+
 def usage_report(ctx, days=7, by="day", today=False):
     """按天 / 按模型 / 按账号聚合。纯 SQL GROUP BY，不需要新表。
 
@@ -660,7 +558,7 @@ def usage_report(ctx, days=7, by="day", today=False):
             " AND COALESCE(kind,'chat') != 'image' AND ms IS NOT NULL"
             " ORDER BY ms".format(e=expr), (since, it["bucket"]))
         vals = [x["ms"] for x in b if x["ms"] is not None]
-        it["p95_ms"] = vals[int(len(vals) * 0.95)] if vals else 0
+        it["p95_ms"] = _p95(vals)
     # ---- 按「模型 × 账号」的明细（明细表用）----
     # 一张表里既有模型又有账号：同模型的多行在页面上用 rowspan 合并，
     # 所以这里必须按模型分组返回（前端不排序，照着顺序渲染）。
@@ -690,8 +588,7 @@ def usage_report(ctx, days=7, by="day", today=False):
     # 账号列只给序号 #N；备注按 trace 同一套口径遮掉实现痕迹
     notes = {}
     for a in ctx["store"].q("SELECT id, note FROM accounts"):
-        hint = (a["note"] or "").strip().lower()
-        notes[a["id"]] = hint[:24] if hint and "recon" not in hint and "added by" not in hint else ""
+        notes[a["id"]] = _public_note(a["note"])
     for r in model_rows:
         aid = r.get("account_id")
         r["acc_no"] = ("#%d" % aid) if aid else ""
@@ -711,7 +608,7 @@ def usage_report(ctx, days=7, by="day", today=False):
         bucket_ms.setdefault((r["name"], r["account_id"]), []).append(r["ms"])
     for r in model_rows:
         vals = bucket_ms.get((r["name"], r["account_id"]), [])
-        r["p95_ms"] = vals[int(len(vals) * 0.95)] if vals else 0
+        r["p95_ms"] = _p95(vals)
 
     # 整区间 p95：把窗口内所有请求的耗时放一起重算，才是「最慢 5%」的真实门槛。
     # 各组 p95 再取 max 是错的口径（少请求的组会被单条慢请求放大）。
@@ -719,7 +616,7 @@ def usage_report(ctx, days=7, by="day", today=False):
         "SELECT ms FROM usage WHERE at >= ? AND ms IS NOT NULL"
         " AND COALESCE(kind,'chat') != 'image' ORDER BY ms", (since,))
     allvals = [x["ms"] for x in allms]
-    overall_p95 = allvals[int(len(allvals) * 0.95)] if allvals else 0
+    overall_p95 = _p95(allvals)
 
     tot = ctx["store"].q1(
         "SELECT COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS total_tokens"
@@ -732,7 +629,7 @@ def usage_report(ctx, days=7, by="day", today=False):
         " kind, points FROM usage WHERE at >= ?", (since,))
     ttfts = sorted(x["ttft_ms"] for x in wrows if x["ttft_ms"])
     ttft_p50 = ttfts[len(ttfts) // 2] if ttfts else 0
-    ttft_p95 = ttfts[int(len(ttfts) * 0.95)] if ttfts else 0
+    ttft_p95 = _p95(ttfts)
     # 输出速度：只算「首字之后」的解码时间，攒批样本（解码 < 600ms）不计入
     sp_tokens = 0
     sp_ms = 0
@@ -927,14 +824,10 @@ def trace(ctx, limit=20, minutes=60, kind=None):
     items = []
     for r in rows:
         d = dict(r)
-        hint = (d.pop("acc_hint", "") or "").strip().lower()
+        hint = d.pop("acc_hint", "")
         aid = d.pop("acc_id", None)
-        # 备注只在「是正常人写的说明」时才外露；"recon 实测链路取得的凭证"、
-        # "added by exchange-url" 这类是实现细节/取证痕迹，一律不外露。
-        if hint and "recon" not in hint and "added by" not in hint:
-            d["account"] = hint[:24]
-        else:
-            d["account"] = ""
+        # 备注只在「是正常人写的说明」时才外露（口径见 _public_note）
+        d["account"] = _public_note(hint)
         # 账号编号只给「#1」这种序号，不带 openid/token；控制台的账号页用的也是这个号
         d["acc_no"] = ("#%d" % aid) if aid else ""
         items.append({k: d.get(k) for k in TRACE_FIELDS + ("account", "acc_no")})
@@ -968,8 +861,8 @@ def health(ctx):
         "accounts": pool.counts(),
         "accounts_expiring": len([r for r in rows if r.get("expiry_warn")]),
         "accounts_expired": pool.counts().get("expired", 0),
-        # 选号模式：manual = 只用在岗号、不自动换号（默认）；auto = 粘性+加权轮询
-        "account_mode": "manual" if pool.is_manual() else "auto",
+        # 选号模式固定 manual：只用 active_account_id（在岗号），不自动换号
+        "account_mode": "manual",
         "active_account": pool.current_id(),
         "models": [a["name"] for a in ctx["models"].get("aliases") or []],
         "tasks_running": tasks["n"] if tasks else 0,
@@ -1069,10 +962,8 @@ def cleanup(ctx):
     kept_usage = store.conn().execute(
         "SELECT COUNT(*) FROM usage WHERE at < ?", (now() - usage_keep * 86400,)).fetchone()[0]
     store.x("DELETE FROM usage WHERE at < ?", (now() - usage_keep * 86400,))
-    # 过期的会话绑定也清掉（只增不减会一直涨，且老绑定会把人钉在低权重号上）
-    ttl_days = float(ctx["config"].get("session_ttl_days") or 0)
-    if ttl_days > 0:
-        store.x("DELETE FROM sessions WHERE at < ?", (now() - ttl_days * 86400,))
+    # 会话绑定表已经不用了（2026-12-02 删掉自动轮换），顺手把历史行清干净
+    store.x("DELETE FROM sessions", ())
     # tasks 只增不减，老记录一并清掉（只删已终态、且超过保留期的）
     task_keep = int(ctx["config"].get("task_keep_days") or 90)
     store.x("DELETE FROM tasks WHERE state IN ('completed','failed') AND created_at < ?",

@@ -1,4 +1,4 @@
-#!/system/bin/sh
+#!/bin/sh
 # 马维斯反代 控制脚本
 #   ./run.sh start|stop|restart|status|log|fg
 # 只监听 127.0.0.1，不对外网开放。
@@ -12,8 +12,27 @@ MAXLOG=5242880          # 5MB 轮转一次，只留一个 .1
 
 mkdir -p data/files logs
 
+# 配置文件位置：与服务端同一条规则（MARVIS_CONFIG > <repo>/config.json）
+CFGPATH=${MARVIS_CONFIG:-$DIR/config.json}
+case "$CFGPATH" in
+  /*) ;;
+  *) CFGPATH="$DIR/$CFGPATH" ;;
+esac
+
+cfgval() {  # cfgval <key> <default>
+  python3 - "$CFGPATH" "$1" "$2" <<'PY'
+import json, sys
+try:
+    v = json.load(open(sys.argv[1], encoding="utf-8-sig")).get(sys.argv[2])
+except Exception:
+    v = None
+print(sys.argv[3] if v in (None, "") else v)
+PY
+}
+
 port() {
-  python3 -c "import json;print(json.load(open('config.json')).get('port',8088))" 2>/dev/null || echo 8088
+  if [ -n "$MARVIS_PORT" ]; then echo "$MARVIS_PORT"; return; fi
+  cfgval port 8088
 }
 
 # ── 出票 shim 目录：不写死，自动推导 + 自举拷贝 ─────────────────────────────
@@ -24,7 +43,7 @@ SHIM_SO="libqimei_patched.so libjni_stub.so libc.so libm.so libdl.so libandroid.
 
 shim_dir() {
   if [ -n "$MARVIS_SHIM_DIR" ]; then echo "$MARVIS_SHIM_DIR"; return; fi
-  CFG=$(python3 -c "import json;print((json.load(open('config.json')).get('shim_dir') or '').strip())" 2>/dev/null)
+  CFG=$(cfgval shim_dir "")
   if [ -n "$CFG" ]; then echo "$CFG"; return; fi
   if [ -w /root ] 2>/dev/null; then echo /root/marvis-shim; return; fi
   echo "${HOME:-/tmp}/.marvis-shim"
@@ -99,6 +118,9 @@ case "$1" in
     echo $! > "$PIDFILE"
     if wait_up; then
       echo "已启动 pid=$(cat "$PIDFILE")  http://127.0.0.1:$(port)  shim=$MARVIS_SHIM_DIR"
+      # 设备指纹的用法提醒：这行是给人看的，不是给解析的
+      _tip="提示：qimei36 可以换设备用，但同一时间只能一台在用；多台同时用会被风控（403 / 4100404）。"
+      if [ -t 1 ]; then printf '\033[31m%s\033[0m\n' "$_tip"; else echo "$_tip"; fi
     else
       echo "启动失败，最后 20 行日志："
       tail -20 "$LOG"

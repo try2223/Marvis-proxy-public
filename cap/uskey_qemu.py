@@ -164,9 +164,27 @@ def probe(config=None):
         reasons.append("垫片目录里没有 libqimei_patched.so（跑 tools/bionic_shim/build.sh）")
     will_be_py = (mode == "py") or (mode == "auto" and py and script)
     if not will_be_py and qbin and exe and os.path.exists(exe) and not os.access(exe, os.X_OK):
-        reasons.append("mint_uk 没有执行权限（chmod +x）")
+        # git/压缩包经常会丢执行位（尤其仓库放在 /sdcard 这种存不住权限的文件系统上），
+        # 能补就自己补，补不了才算不可用。
+        try:
+            os.chmod(exe, 0o755)
+        except OSError:
+            reasons.append("mint_uk 没有执行权限（chmod +x %s）" % exe)
     if rootfs == "":
         reasons.append("未配置 qemu_rootfs（动态链接的小程序需要 aarch64 sysroot，给 -L）")
+    elif not will_be_py:
+        # 只跑 mint_uk 时，rootfs 里必须有垫片依赖的那几个 glibc 库：
+        # libqimei_patched.so → libm.so（垫片）→ 真要 libm.so.6；缺了就是
+        # "dlopen: libm.so.6: cannot open shared object file"。
+        # sysroot 用「目标机绝对路径」布局：/lib/ld-linux-aarch64.so.1 与 /lib/*.so.6
+        # （qemu -L 会把 <rootfs> 当根，扁平放在 rootfs 根下它会找不到）。两种布局都认。
+        def _in_rootfs(name):
+            return any(os.path.exists(os.path.join(rootfs, d, name))
+                       for d in ("lib", "lib/aarch64-linux-gnu", ""))
+        miss = [n for n in ("libc.so.6", "libm.so.6") if not _in_rootfs(n)]
+        if miss:
+            reasons.append("rootfs 里缺 %s（qemu -L 只认 sysroot，不认宿主的库；"
+                           "从 arm64 libc6 包里取同名文件放进 %s）" % ("、".join(miss), rootfs))
 
     # 动态链接的程序必须有 sysroot；py 模式同理（python3 也是动态链接的）
     need_rootfs = bool(reasons and any("rootfs" in r for r in reasons))
