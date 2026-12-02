@@ -182,7 +182,9 @@ jobs:
 
       - name: 起服务（入口脚本，和用户手里那条命令一致）
         run: |
+          # 假指纹：local 通道的就绪条件里含「有没有填指纹」，没有会判 backend 为空
           nohup env MARVIS_HOST=127.0.0.1 MARVIS_PORT=8088 \
+            MARVIS_QIMEI36=0123456789abcdef0123456789abcdef \
             sh deploy/docker/entrypoint.sh > /tmp/serve.log 2>&1 &
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8088/health -o /tmp/health.json 2>/dev/null; then break; fi
