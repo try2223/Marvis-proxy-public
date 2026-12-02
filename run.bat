@@ -57,7 +57,7 @@ if /i "%MODE%"=="accept" goto :accept
 goto :fg
 
 :fg
-echo [提示] qimei36 可以换设备用，但同一时间只能一台在用；多台同时用会被风控（403 / 4100404）。
+echo [TIP] qimei36 is per-machine: only one machine at a time.
 echo === foreground on http://127.0.0.1:8088 - Ctrl+C to stop ===
 echo     logs print here; use "run.bat bg" to write into logs\serve.log
 echo.
@@ -65,7 +65,7 @@ echo.
 goto :done
 
 :bg
-echo [提示] qimei36 可以换设备用，但同一时间只能一台在用；多台同时用会被风控（403 / 4100404）。
+echo [TIP] qimei36 is per-machine: only one machine at a time.
 echo === background: logs go to logs\serve.log ===
 rem serve.py always appends its own output to logs\serve.log (tee), so the child
 rem must NOT also redirect into that file, otherwise every line shows up twice.
