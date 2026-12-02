@@ -28,6 +28,14 @@ import os
 import re
 import sys
 
+# Windows 控制台默认代码页（cp1252 / cp936）装不下中文结论，不先兜住的话
+# 本脚本会在"打印提醒"时抛 UnicodeEncodeError，自己把自己判成失败。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 SKIP_DIRS = {".git", "__pycache__", "node_modules", "dist", "build",
              "backups", "data", "logs", "wire-backup", "native"}
 EXTS = (".bat", ".cmd")

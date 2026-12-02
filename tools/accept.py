@@ -20,6 +20,14 @@ import sys
 import urllib.error
 import urllib.request
 
+# 英文版 Windows 的控制台是 cp1252，中文一 print 就 UnicodeEncodeError，
+# 验收脚本会把自己判成 FAIL。先兜住输出编码。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 fails = []
 skips = []

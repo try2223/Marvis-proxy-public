@@ -82,6 +82,11 @@ jobs:
     name: Windows · 入口批处理真跑一遍
     runs-on: windows-latest
     timeout-minutes: 10
+    env:
+      # runner 的控制台默认 cp1252，中文一 print 就 UnicodeEncodeError：
+      # 0.3.2 首跑就是这么挂的（lint_bat.py 在打印提醒时自己崩掉）。
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     steps:
       - uses: actions/checkout@v4
 
@@ -95,7 +100,12 @@ jobs:
 
       - name: run.bat status（cmd 解析错位会在这里现形）
         shell: cmd
-        run: call run.bat status > status.log 2>&1
+        run: |
+          call run.bat status > status.log 2>&1
+          type status.log
+          rem 服务没起时 status 本来就会以非零退出，这一步只看它有没有被解析坏，
+          rem 所以固定返回 0；真正的判据是下一步对输出内容的扫描。
+          exit /b 0
 
       - name: 检查 status 输出里有没有解析错位的痕迹
         shell: pwsh

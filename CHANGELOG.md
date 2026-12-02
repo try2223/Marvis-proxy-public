@@ -13,6 +13,7 @@
 
 - 新增 `deploy/lint_bat.py`：检查 `*.bat` / `*.cmd` 的裸 LF、UTF-8 BOM、非法编码，以及中文出现在 `chcp 65001` 之前的情况（0.3.1 的 `run.bat` 行尾事故就属于这类，三道闸都没有）。
 - `ci.yml` 加了 `windows-latest` 作业：跑 `lint_bat.py`、`check.py`，再执行一次 `call run.bat status` 并断言没有 `is not recognized` 之类的解析错误；`scripts` 作业也加了 `lint_bat.py`。
+- 英文版 Windows 的控制台代码页是 cp1252，`lint_bat.py`、`check.py`、`accept.py` 打印中文结论时会抛 `UnicodeEncodeError` 并把自己判成失败（0.3.2 首次 CI 就是这么挂的）。三个脚本启动时把输出流改判成 UTF-8（不可编码字符替换），`windows` 作业也补了 `PYTHONUTF8` / `PYTHONIOENCODING`。
 
 **其他**
 

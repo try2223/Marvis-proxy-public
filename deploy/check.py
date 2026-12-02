@@ -16,6 +16,14 @@ import sys
 import time
 import urllib.request
 
+# Windows 控制台默认代码页（cp1252 / cp936）装不下中文，不先兜住的话
+# 自检会在打印结论时抛 UnicodeEncodeError，把"全好"变成"失败"。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else
                        os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SHIM = os.path.join(ROOT, "tools", "bionic_shim")
