@@ -41,6 +41,22 @@ for f in install.sh run.sh deploy/docker/entrypoint.sh deploy/linux/install.sh \
   [ -f "$STAGE/$f" ] && chmod 755 "$STAGE/$f"
 done
 
+# 2b) Windows 批处理必须是 CRLF：cmd.exe 读 LF 结尾的 .bat 会吞掉行首字符，
+#     把 `rem ... foreground` 这种注释当成命令执行（实测报「'foreground' 不是内部
+#     或外部命令」）。仓库里 eol=lf，检出到这层可能已经是 LF，所以打包时统一转。
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$STAGE" <<'PYBAT'
+import os, sys
+root = sys.argv[1]
+for base, _dirs, files in os.walk(root):
+    for name in files:
+        if name.lower().endswith(".bat"):
+            p = os.path.join(base, name)
+            b = open(p, "rb").read().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            open(p, "wb").write(b.replace(b"\n", b"\r\n"))
+PYBAT
+fi
+
 # 3) 首次落地用的空目录 + 说明
 mkdir -p "$STAGE/data" "$STAGE/logs"
 cat > "$STAGE/INSTALL.txt" <<'TXT'
