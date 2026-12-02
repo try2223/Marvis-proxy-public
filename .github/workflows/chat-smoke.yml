@@ -1,0 +1,156 @@
+# 临时手工任务：在真 x86_64 runner 上起一份服务，把控制台通过 cloudflared 临时隧道暴露出来，
+# 让人在浏览器里完成一次真实登录，然后由 job 自己发一条真对话并打印结果。
+#
+# 为什么不在 job 里自动登录：QQ/微信授权必须由人在浏览器点，code 只能用一次、约 5 分钟有效，
+# 而 runner 的 127.0.0.1 外面访问不到。所以这里把控制台暴露出去，人点完，job 负责验证。
+#
+# 用完即弃：容器、data 目录、账号都在 runner 上，job 结束就没了。
+name: 临时联调（真登录 + 真对话）
+
+on:
+  workflow_dispatch:
+    inputs:
+      qimei:
+        description: '本机 qimei36（36 位十六进制）'
+        required: false
+        default: '<本机指纹已移除>'
+      wait_minutes:
+        description: '等登录的最长分钟数'
+        required: false
+        default: '45'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chat-smoke
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: 起服务 + 隧道 + 等登录 + 真对话
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建镜像
+        run: docker build -f deploy/docker/Dockerfile -t marvis-proxy:smoke .
+
+      - name: 起容器（带指定 qimei36）
+        env:
+          QIMEI: ${{ inputs.qimei }}
+        run: |
+          set -euo pipefail
+          mkdir -p data logs
+          sudo chown -R 10001:10001 data logs
+          docker run -d --name mp --user 10001:10001 \
+            -p 127.0.0.1:8088:8088 \
+            -e MARVIS_QIMEI36="$QIMEI" \
+            -e MARVIS_USKEY_BACKEND=qemu \
+            -v "$PWD/data:/app/data" -v "$PWD/logs:/app/logs" \
+            marvis-proxy:smoke
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8088/health -o /tmp/h.json 2>/dev/null; then break; fi
+            sleep 2
+          done
+          test -s /tmp/h.json || { echo "::error::服务没起来"; docker logs mp | tail -60; exit 1; }
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/h.json"))
+          u = d["uskey"]
+          print("backend=%s uskey_ok=%s qimei=%s" % (u.get("backend"), u.get("ok"), u.get("qimei36")))
+          assert u.get("backend") == "qemu", "backend 应为 qemu，实际 %r" % u.get("backend")
+          assert u.get("ok") is True, "出票通道未就绪：%r" % u
+          PY
+          docker exec mp sh -c 'grep -o "\"marvis_qimei36\": \"[0-9a-f]*\"" /app/config.json || true'
+
+      - name: 开临时隧道
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo curl -fsSL -o /usr/local/bin/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          sudo chmod +x /usr/local/bin/cloudflared
+          nohup cloudflared tunnel --url http://127.0.0.1:8088 --no-autoupdate > /tmp/cf.log 2>&1 &
+          url=""
+          for i in $(seq 1 40); do
+            url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
+            [ -n "$url" ] && break
+            sleep 2
+          done
+          if [ -z "$url" ]; then
+            echo "::error::隧道没起来（这个网络可能封了 trycloudflare）："; tail -30 /tmp/cf.log; exit 1
+          fi
+          echo "PUBLIC_URL=$url" >> "$GITHUB_ENV"
+          echo "::notice title=控制台地址::$url/console/#/accounts"
+          # 把地址写进仓库（tunnel.txt），这样在 job 还没结束时也能从外面读到；
+          # 运行日志要等 job 结束才可取，等 60 分钟的登录就完全看不见地址了。
+          b64=$(printf '%s' "$url/console/#/accounts" | base64 -w0)
+          [ -n "${GH_TOKEN:-}" ] || echo "（没有 token，跳过写仓库）"
+          curl -fsS -X PUT "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/tunnel.txt" \
+            -H "Authorization: Bearer ${GH_TOKEN:-}" \
+            -H "Content-Type: application/json" \
+            -d "{\"message\":\"tunnel url\",\"content\":\"$b64\"}" >/dev/null || echo "（写 tunnel.txt 失败，不影响主流程）"
+
+      - name: 等登录（最多 N 分钟）
+        env:
+          WAIT: ${{ inputs.wait_minutes }}
+        run: |
+          set -euo pipefail
+          echo "在浏览器打开：$PUBLIC_URL/console/#/accounts"
+          echo "点「＋」→ 生成授权链接 → 登录 → 把落地页整段粘回来 → 兑换并加入池子"
+          n=0
+          while [ "$n" -lt $((WAIT * 12)) ]; do
+            cnt=$(curl -fsS http://127.0.0.1:8088/admin/accounts 2>/dev/null \
+                  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d.get("accounts") or d.get("rows") or []))' 2>/dev/null || echo 0)
+            if [ "${cnt:-0}" -gt 0 ]; then echo "已登录：${cnt} 个号"; break; fi
+            n=$((n + 1)); sleep 5
+          done
+          [ "${cnt:-0}" -gt 0 ] || { echo "::error::等不到登录（${WAIT} 分钟）"; docker logs mp | tail -40; exit 1; }
+
+      - name: 真对话验证
+        run: |
+          set -euo pipefail
+          KID=$(curl -fsS -X POST http://127.0.0.1:8088/admin/keys -H 'Content-Type: application/json' \
+                -d '{"name":"smoke","remark":"临时"}' \
+                | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+          KEY=$(curl -fsS -X POST "http://127.0.0.1:8088/admin/keys/$KID/reveal" \
+                | python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])')
+          echo "--- 非流式"
+          curl -fsS -X POST http://127.0.0.1:8088/v1/chat/completions \
+            -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" \
+            -d '{"model":"deepseek-v4-1-flash-261017","messages":[{"role":"user","content":"用一句话说明你是哪个模型"}],"max_tokens":40}' \
+            > /tmp/chat.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/chat.json"))
+          print("model=", d.get("model"))
+          print("content=", d["choices"][0]["message"]["content"][:80].replace("\n", " "))
+          print("tokens=", d["usage"]["total_tokens"])
+          PY
+          echo "--- 流式头两行"
+          curl -fsS -N -X POST http://127.0.0.1:8088/v1/chat/completions \
+            -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" \
+            -d '{"model":"deepseek-v4-1-flash-261017","messages":[{"role":"user","content":"说三个字"}],"max_tokens":16,"stream":true}' \
+            | head -2
+          curl -fsS -X POST "http://127.0.0.1:8088/admin/keys/$KID/delete" >/dev/null || true
+          echo "::notice title=结果::x86_64 + qemu 出票 + 真登录 + 真对话 全部通过"
+          {
+            echo "MODEL=$(python3 -c 'import json;print(json.load(open("/tmp/chat.json"))["model"])')"
+            echo "CONTENT=$(python3 -c 'import json;print(json.load(open("/tmp/chat.json"))["choices"][0]["message"]["content"].replace(chr(10)," ")[:60])')"
+            echo "TOKENS=$(python3 -c 'import json;print(json.load(open("/tmp/chat.json"))["usage"]["total_tokens"])')"
+            echo "RESULT=PASS"
+          } > /tmp/result.txt
+          b64=$(base64 -w0 /tmp/result.txt)
+          curl -fsS -X PUT "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/result.txt" \
+            -H "Authorization: Bearer ${GH_TOKEN:-}" -H "Content-Type: application/json" \
+            -d "{\"message\":\"smoke result\",\"content\":\"$b64\"}" >/dev/null || true
+
+      - name: 收尾
+        if: always()
+        run: |
+          docker logs mp 2>&1 | tail -60 || true
+          tail -20 /tmp/cf.log || true
+          docker rm -f mp || true

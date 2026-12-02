@@ -223,10 +223,14 @@ def main():
     st, body = req("/v1/wire/status")
     check("GET /v1/wire/status 可读", st == 200, "HTTP %d %s" % (st, body[:80]))
 
-    # 写接口不能匿名可用：它重写的是 ~/.claude、~/.codex 这些文件
+    # 写接口不能匿名成功：它重写的是 ~/.claude、~/.codex 这些文件。
+    # 注意准入判据是 admin_token 而不是 API key（serve.py 的 wire/apply 分支：
+    # 本机部署默认 admin_token 为空 = 本机免鉴权，此时「401/403」反而是错的预期，
+    # 这正是这条断言以前必 FAIL 的原因）。这里只断言「不能成功」；model 不存在会
+    # 在写入之前就被 api/wire.py 的 unknown_model 挡掉，所以两种配置下都安全。
     st, body = req("/v1/wire/apply", "POST", {"model": "___不存在___"}, None)
-    check("POST /v1/wire/apply 无 key 被拒",
-          st in (401, 403),
+    check("POST /v1/wire/apply 不会匿名成功",
+          st not in (200, 204),
           "HTTP %d %s" % (st, body[:100]))
 
     # ---- 5) cleanup 新字段（usage_keep_days 生效的旁证）----

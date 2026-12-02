@@ -16,6 +16,10 @@ on:
       - "tools/bionic_shim/**"
       - "tools/qemu/**"
       - "run.sh"
+      - "run.bat"
+      - "backup.bat"
+      - "**/*.bat"
+      - "**/*.cmd"
       - "serve.py"
       - "core/cfgpath.py"
       - ".github/workflows/ci.yml"
@@ -47,6 +51,9 @@ jobs:
           sh -n deploy/linux/setup_qemu.sh
           sh -n deploy/remote_test.sh
 
+      - name: 批处理体检（行尾 / BOM / 代码页）
+        run: python3 deploy/lint_bat.py
+
       - name: 部署回归（假仓库，26 项）
         run: |
           if [ -f dev/tests/deploy_test.sh ]; then
@@ -66,6 +73,46 @@ jobs:
 
       - name: 文件体检
         run: python3 deploy/check.py
+
+  # ---------------------------------------------------------------- Windows
+  # 0.3.1 的 run.bat 是「裸 LF + UTF-8 中文」，上面所有 Linux job 全绿，用户一
+  # 双击就报「文件名、目录名或卷标语法不正确」。这一条就是为那次事故加的：
+  # 在真的 cmd.exe 里跑入口脚本，解析一旦错位就会吐出那几句特征报错。
+  windows:
+    name: Windows · 入口批处理真跑一遍
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 行尾 / BOM / 代码页
+        shell: pwsh
+        run: python deploy/lint_bat.py
+
+      - name: 文件体检（Windows 上不该有 qemu 假失败）
+        shell: pwsh
+        run: python deploy/check.py
+
+      - name: run.bat status（cmd 解析错位会在这里现形）
+        shell: cmd
+        run: call run.bat status > status.log 2>&1
+
+      - name: 检查 status 输出里有没有解析错位的痕迹
+        shell: pwsh
+        run: |
+          Get-Content status.log
+          # 裸 LF 时 cmd 会吞掉行首字符，于是打出这些东西
+          $bad = @(
+            "is not recognized",
+            "syntax of the command is incorrect",
+            "The system cannot find the path specified"
+          )
+          $hit = Select-String -Path status.log -Pattern $bad -SimpleMatch
+          if ($hit) {
+            $hit | ForEach-Object { Write-Host "::error::$($_.Line)" }
+            exit 1
+          }
+          Write-Host "bat parsed clean"
 
   # ---------------------------------------------------------------- 真镜像
   docker:

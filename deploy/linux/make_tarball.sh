@@ -5,7 +5,8 @@
 #   sh deploy/linux/make_tarball.sh /tmp/out     # 指定输出目录
 #
 # 包里包含：代码、控制台、垫片、随包 qemu、deploy 脚本、config.example.json
-# 不包含：data/ logs/ backups/ config.json dev/ docs/ __pycache__（这些是运行数据与本机资产）
+# 不包含：data/ logs/ backups/ config.json dev/ docs/ maintenance/out/ __pycache__
+#         （这些是运行数据与本机资产）
 #
 # 为什么要在 staging 里过一遍：Android 的 /sdcard 存不住执行位，
 # 直接从原地 tar 出去的 qemu / mint_uk 会变成 644，落地后还得手动 chmod。
@@ -26,6 +27,7 @@ tar -C "$ROOT" \
     --exclude=./dist --exclude='./*.tar.gz' --exclude='./*.zip' \
     --exclude='*/__pycache__' --exclude='*.pyc' --exclude=./.git \
     --exclude=./wire-backup --exclude=./native --exclude=./serve.pid \
+    --exclude=./maintenance/out \
     -cf - . | tar -C "$STAGE" -xf -
 
 # 2) 规范化权限位（Android 上 chmod 存不住，打包必须显式设）

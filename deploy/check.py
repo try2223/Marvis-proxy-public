@@ -21,6 +21,12 @@ ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else
 SHIM = os.path.join(ROOT, "tools", "bionic_shim")
 QM = os.path.join(ROOT, "tools", "qemu")
 
+# Windows 上这两个 ELF 根本执行不了，也不需要执行：Windows 走 ctypes 通道
+# （cap/uskey_ctypes.py 读本机 Marvis 客户端的设备上下文出票），qemu 通道只在
+# Linux x86_64 上被选中。所以下面凡是「真跑一次 aarch64 程序」的检查，
+# Windows 必须跳过——不跳的话每次体检都会报一条假的失败，还带 exit code 1。
+WIN = sys.platform.startswith("win")
+
 # 出票必须的文件：名字 -> 说明
 SHIM_FILES = [
     ("libqimei_patched.so", "打过版本表补丁的 libqimei（真正算票的）"),
@@ -156,7 +162,6 @@ def _hetero_exec_hint():
 
 def main():
     global bad
-    need_exec = platform.machine() in ("x86_64", "AMD64", "amd64")
     c = cfg()
     arch = platform.machine()
     print("仓库：%s" % ROOT)
@@ -197,11 +202,18 @@ def main():
         print("         写入：sh deploy/linux/install.sh --qimei <36位十六进制>")
     print()
 
-    want_qemu = arch in ("x86_64", "AMD64", "amd64")
-    print("qemu（tools/qemu）—— %s：" % ("本机是 x86_64，出票必须走这里" if want_qemu else "本机不是 x86_64，用不到"))
+    want_qemu = arch in ("x86_64", "AMD64", "amd64") and not WIN
+    if WIN:
+        qemu_head = "本机是 Windows，出票走 ctypes 通道，这里只核对随包文件在不在"
+    elif want_qemu:
+        qemu_head = "本机是 x86_64，出票必须走这里"
+    else:
+        qemu_head = "本机不是 x86_64，用不到"
+    print("qemu（tools/qemu）—— %s：" % qemu_head)
     for name, desc in QEMU_FILES:
         # 只有本机真要跑 qemu 时才计较执行位；别的架构上这文件只是随包放着
-        check(os.path.join(QM, name), desc, need_exec=(need_exec and name == "qemu-aarch64"))
+        check(os.path.join(QM, name), desc,
+              need_exec=(want_qemu and name == "qemu-aarch64"))
     print()
 
     # 通道解析：按 cap/uskey_local.py 的真实规则算一遍，看它最终挑中哪个目录
@@ -221,7 +233,9 @@ def main():
             print("  [提示] config.json 里 shim_dir=%s，实际解析到 %s —— 以解析结果为准；"
                   "想固定就把它写对或设 MARVIS_SHIM_DIR" % (want_shim, d))
         ent = c.get("uskey_backend") or os.environ.get("MARVIS_USKEY_BACKEND") or "auto"
-        print("  uskey_backend：%s%s" % (ent, "" if ent != "auto" else "（自动：aarch64→local，x86_64→qemu）"))
+        auto_hint = ("（自动：Windows→ctypes，aarch64→local，x86_64→qemu）" if WIN
+                     else "（自动：aarch64→local，x86_64→qemu）")
+        print("  uskey_backend：%s%s" % (ent, auto_hint if ent == "auto" else ""))
     except Exception as e:
         bad += 1
         print("  [失败] 导入 cap.uskey_local 出错：%s: %s" % (type(e).__name__, e))
@@ -234,14 +248,18 @@ def main():
 
         def dyn(path):
             try:
-                out = sp.run(["readelf", "-d", path], capture_output=True, text=True, timeout=10).stdout
+                r = sp.run(["readelf", "-d", path], capture_output=True, text=True, timeout=10)
             except Exception:
-                return [], ""
+                return None, None
+            if r.returncode != 0:
+                return None, None
+            out = r.stdout or ""
             need = [ln.split("[")[1].rstrip("]") for ln in out.splitlines() if "(NEEDED)" in ln]
             son = [ln.split("[")[1].rstrip("]") for ln in out.splitlines() if "(SONAME)" in ln]
             return need, (son[0] if son else os.path.basename(path))
 
         provided, missing = {}, []
+        seen_any = False
         for d in (SHIM, os.path.join(QM, "rootfs"), os.path.join(QM, "rootfs", "lib")):
             if not os.path.isdir(d):
                 continue
@@ -252,6 +270,9 @@ def main():
                 if not os.path.isfile(path):
                     continue
                 need, soname = dyn(path)
+                if need is None:
+                    continue
+                seen_any = True
                 if soname:
                     provided[soname] = f
                 for n in need:
@@ -261,7 +282,11 @@ def main():
         for f, n in list(missing):
             if n in provided:
                 missing.remove((f, n))
-        if missing:
+        if not seen_any:
+            # 没有 readelf（Windows 默认就没有）时，一个库都读不出来。
+            # 这种时候报「闭包完整」是假绿，宁可说没查。
+            print("  [跳过] 找不到 readelf，读不了 ELF 的 NEEDED —— 这一项没查（Linux 上正常）")
+        elif missing:
             bad += 1
             for f, n in missing:
                 print("  [缺失] tools/…/%s 需要 %s，垫片和 rootfs 里都没有" % (f, n))
@@ -280,6 +305,29 @@ def main():
         if okq is False:
             bad += 1
         print()
+    elif WIN:
+        print("实跑自检（qemu + mint_uk）—— 跳过：Windows 上不出票走 qemu。")
+        print("  要验证出票，起服务后看 /health 里的 uskey.channels.ctypes 是否为 true。")
+        print()
+
+    # 批处理：Linux 上这几行代码跑不到，但发出去的 .bat 是 Windows 用户的第一步。
+    # 0.3.1 的 run.bat 是裸 LF，所有 Linux 检查全绿、用户一双击就报错 —— 这里补上。
+    print("批处理（*.bat / *.cmd 的行尾与编码）：")
+    lint = os.path.join(ROOT, "deploy", "lint_bat.py")
+    if not os.path.exists(lint):
+        print("  [跳过] 没有 deploy/lint_bat.py")
+    else:
+        try:
+            r = subprocess.run([sys.executable, lint, ROOT],
+                               capture_output=True, text=True, timeout=60)
+            out = ((r.stdout or "") + (r.stderr or "")).strip()
+            for ln in out.splitlines():
+                print("  " + ln)
+            if r.returncode != 0 and "没有找到" not in out:
+                bad += 1
+        except Exception as e:
+            print("  [跳过] 跑不起来：%s: %s" % (type(e).__name__, e))
+    print()
 
     # 端口：有人占着就别再起一份
     host = c.get("host") or os.environ.get("MARVIS_HOST") or "127.0.0.1"
@@ -312,7 +360,8 @@ def main():
         print("结论：%d 处问题。文件缺就补齐（重新完整克隆/解包仓库）；"
               "qemu 跑不动是环境问题，换真机/真 VM" % bad)
         return 1
-    print("结论：全部就绪。可以直接启动：python3 -u serve.py")
+    print("结论：全部就绪。可以直接启动：%s" % (
+        "run.bat bg" if WIN else "python3 -u serve.py"))
     return 0
 
 

@@ -21,3 +21,9 @@
 *.db   binary
 *.zip  binary
 *.gz   binary
+
+# 多级扩展名与无扩展名的二进制（aarch64 运行库叫 libc.so.6 / libdl.so.2，垫片编译产物叫 mint_uk）。
+# git 目前靠「前 8K 里有 NUL」自动识别成二进制，所以没出事；显式标出来，免得哪天真被当成文本转行尾。
+*.so.* binary
+mint_uk       binary
+qemu-aarch64  binary

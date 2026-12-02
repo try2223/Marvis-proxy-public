@@ -1,22 +1,60 @@
 # -*- coding: utf-8 -*-
 """马维斯反代入口：单进程 ThreadingHTTPServer，只监听 127.0.0.1。
 
-路由：
-  GET  /health
-  GET  /v1/models
-  POST /v1/chat/completions            （OpenAI 兼容，支持 stream）
-  POST /v1/images/generations          （M3）
-  GET  /v1/images/tasks/<id>           （M3）
-  GET  /files/<name>                   （产物下载）
-  POST /admin/login/start
-  POST /admin/login/exchange
-  GET  /admin/accounts
-  POST /admin/accounts/<id>/<action>      （use/refresh/disable/enable/delete/note/qimei/probe）
-  POST /admin/accounts/probe-all          （一键探测：池里每个号并发探活）
-  POST /admin/models/probe                （槽位探测：每个上游槽位打一发，读回真实模型名）
-  GET  /admin/routing                    （路由视角：候选号 / 负载 / 落点）
-  GET  /admin/usage
-  POST /admin/cleanup
+路由全表（<尖括号> 是路径参数；这张表要和下面的分发代码一起改，别只改一边）：
+
+  观察面
+    GET  /health                       存活 + 通道/账号/风控摘要
+    GET  /metrics                      运行指标（Prometheus 文本格式）
+    GET  /v1/models                    OpenAI 兼容模型表（含 provider 块）
+    GET  /v1/provider                  本服务的 provider 信息（/v1/info、/provider 同义）
+    GET  /                             控制台（/、/index.html、/console*、/favicon.ico）
+    GET  /files/<name>                 产物下载（先 basename，防路径穿越）
+    GET  /v1/images/tasks/<id>         图片任务轮询
+
+  对话
+    POST /v1/chat/completions          OpenAI 兼容，支持 stream
+    POST /v1/messages                  Anthropic Messages 兼容
+    POST /v1/messages/count_tokens     只数 token，不打上游
+    POST /v1/images/generations        出图
+
+  接线口（会改写 ~/.claude、~/.codex、dsh、zcode 的配置）
+    GET  /v1/wire/<action>             只读：agents/status/models/usage/recent/keys/health
+    GET  /v1/wire/observe              只读但要 admin_token（账号池/链路摘要更敏感）
+    POST /v1/wire/<action>             同上的只读动作走 POST 也可以
+    POST /v1/wire/apply                写：把模型写进各 agent 配置
+    POST /v1/wire/rollback             写：按备份逐字节还原
+
+  管理
+    GET  /admin/accounts               账号池
+    POST /admin/accounts/<id>/<action> use/refresh/disable/enable/delete/note/qimei/probe
+    POST /admin/accounts/probe-all     池里每个号并发探活
+    POST /admin/login/start            扫码/登录起手
+    POST /admin/login/exchange         换 ticket
+    POST /admin/models/probe           槽位探测：每个上游槽位打一发，读回真实模型名
+    GET  /admin/routing                路由视角：候选号 / 负载 / 落点
+    GET  /admin/usage                  用量统计
+    POST /admin/cleanup                清账（usage_keep_days）
+    GET  /admin/keys                   客户端 key 列表（只给 key_masked）
+    POST /admin/keys                   新建 key
+    POST /admin/keys/<id>/<action>     reveal/disable/enable/delete
+    GET  /admin/risk                   风控状态
+    POST /admin/risk/resume            手动解除暂停（重启也会清掉）
+    GET  /admin/trace                  最近的请求链路
+    GET  /admin/cost                   成本估算
+    GET  /admin/wallet                 上游额度
+    GET  /admin/log?file=&tail=N       读日志尾巴（file 只允许 logs/ 下的 *.log，默认 serve.log/200 行）
+    GET  /admin/live                   在途请求 + 最近 5 秒 token 增长快照（给控制台轮询）
+    GET  /admin/backups                备份列表
+    POST /admin/backup                 立刻备份一次
+    POST /admin/refresh-ahead          提前刷新即将到期的号
+    GET  /admin/sanitize               护栏/脱敏规则
+    POST /admin/sanitize/reset         恢复默认规则
+
+鉴权：对话与下载类接口认 API key（X-API-Key 或 Authorization: Bearer）；/admin/*
+和 /v1/wire/observe、/v1/wire/apply、/v1/wire/rollback 认 admin_token（
+X-Admin-Token 或 Bearer）。**admin_token 为空 = 本机免鉴权**——服务只监听
+127.0.0.1，这是默认形态；要放到别处就先把 admin_token 设上。
 """
 import json
 import os

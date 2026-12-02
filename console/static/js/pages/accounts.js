@@ -162,6 +162,10 @@ export default {
         <div class="shead"><span class="shead-label">加号</span><span class="shead-rule"></span>
           <span class="shead-meta">授权链接约 5 分钟有效</span></div>
         <div class="well" style="padding:16px">
+          <p class="field-hint" style="margin:0 0 12px">
+            ⚠️ <strong>别连着加号</strong>：短时间内加超过两个号会直接招来风控（新号一登录就
+            <code>403 / 4100404</code>，严重时整池暂停）。加完一个先用它跑一句话，确认能出内容，再加下一个。
+          </p>
           <div class="form-row">
             <div class="field" style="min-width:150px">
               <label class="field-label" for="login-type">登录方式</label>

@@ -2,6 +2,27 @@
 
 按「对外可见的行为」记，不记内部重构细节。倒序。
 
+## 未发布
+
+**修复**
+
+- `deploy/check.py` 在 Windows 上把「qemu + mint_uk 实跑自检」当成失败并 exit 1：现在按平台分流，Windows 只核对随包文件是否齐备，并明确说明出票走 `ctypes` 通道；找不到 `readelf` 时不再假报「依赖闭包完整」，改为如实标注跳过。
+- 版本号改为读仓库根的 `VERSION` 文件：`/health`、`/v1/provider` 与响应头 `Server:` 不再是写死的 0.3.0。
+
+**CI**
+
+- 新增 `deploy/lint_bat.py`：检查 `*.bat` / `*.cmd` 的裸 LF、UTF-8 BOM、非法编码，以及中文出现在 `chcp 65001` 之前的情况（0.3.1 的 `run.bat` 行尾事故就属于这类，三道闸都没有）。
+- `ci.yml` 加了 `windows-latest` 作业：跑 `lint_bat.py`、`check.py`，再执行一次 `call run.bat status` 并断言没有 `is not recognized` 之类的解析错误；`scripts` 作业也加了 `lint_bat.py`。
+
+**其他**
+
+- `tools/accept.py` 里「`POST /v1/wire/apply` 无 key 被拒」的断言改成「不会匿名成功」——该接口的准入判据是 `admin_token` 而不是 API key，原断言永远 FAIL。
+- `deploy/linux/make_tarball.sh` 排除 `maintenance/out/`：0.3.1 的发布包里混进了 `maintenance/out/relocate_ctx.json`（跑脚本时产生的运行产物）。
+
+**风控经验**
+
+- 加号别贪快：**短时间内连加超过两个号会直接触发风控**（表现为新号一登录就 `403 / 4100404`，严重时整池暂停）。README、`START-HERE.md` 与控制台「账号池 → 加号」面板都补了这条提示。
+
 ## 0.3.1 — 2026-12-02
 
 **部署**
