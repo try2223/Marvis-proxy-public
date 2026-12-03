@@ -102,7 +102,9 @@ sudo sh install.sh --systemd --qimei <36位十六进制>  # 装成服务并启�
 `qimei36` 取自你自己的客户端（Windows 客户端的数据目录 / 安卓端的私有目录），填一次即可；
 不填也能起服务、开控制台，但每条对话会被上游拒绝（`403 / 4100404`）。
 
-不用 systemd 就直接 `sh run.sh start`。Docker 两条：
+不用 systemd 就直接 `sh run.sh start`——第一次跑会自动把 `shim_dir` / `qemu_bin` / `qemu_rootfs`
+补进 `config.json`（x86_64 上顺手把随包 qemu 复制到 `data/.qemu/`），所以也可以先只填
+`marvis_qimei36`，再直接 `sh run.sh start`。Docker 两条：
 
 ```sh
 sudo mkdir -p data logs && sudo chown -R 10001:10001 data logs

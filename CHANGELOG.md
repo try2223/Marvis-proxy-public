@@ -7,6 +7,8 @@
 **修复**
 
 - qemu 通道（x86_64 宿主）出票改用 `config.json` 的 `marvis_qimei36`：`mint_uk.c` 把 36 位指纹按两处区间写进 338 字节明文，`cap/uskey_qemu.py` 负责传参。此前靠 `libqimei_patched.so` 在 qemu 环境里自算指纹，票里的设备指纹和配置里的不是同一个，上游一律 `403 / 4100404`——这也是「qemu 通道明明出票成功却一直被风控」的真正原因。
+- `run.sh start` 首次运行自动补齐 `config.json` 的 `shim_dir` / `qemu_bin` / `qemu_rootfs`（x86_64 上顺手把随包 qemu 复制到 `data/.qemu/` 并 `chmod +x`）。此前跳过 `install.sh` 直接 `run.sh start`，这三个键是空的，所有出票通道都探测不到，每句话都 `503`。只补空键，用户填过的值不动；`marvis_qimei36` 为空时给出明确提示。
+
 
 **新增**
 
