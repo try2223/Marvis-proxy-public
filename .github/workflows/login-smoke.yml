@@ -13,9 +13,10 @@ on:
   workflow_dispatch:
     inputs:
       qimei:
-        description: '本机 qimei36（36 位十六进制）'
+        # 不要在这里写默认值：设备指纹不落仓库、不进历史。
+        # dispatch 时手填，或改用仓库 secret（MARVIS_QIMEI36）。
+        description: '本机 qimei36（36 位十六进制，dispatch 时手填）'
         required: true
-        default: 'e88183ae5c9bbb34d46c898b300018119c0b'
       wait_minutes:
         description: '等我贴回落地页的最长分钟数'
         required: false
