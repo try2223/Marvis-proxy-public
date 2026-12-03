@@ -22,6 +22,8 @@ def main():
     bus = (os.environ.get("BUS") or "").strip()
     hook = (os.environ.get("HOOK_URL") or "").strip()
     token = (os.environ.get("HOOK_TOKEN") or "").strip()
+    # guid 空串会让 SDK 返回一个 2 字符的怪结果，必须是个 32 位 hex
+    guid = (os.environ.get("GUID") or "").strip() or ("0" * 32)
     if not bus or not hook or not token:
         print("缺 BUS / HOOK_URL / HOOK_TOKEN")
         return 2
@@ -32,9 +34,9 @@ def main():
     if not q:
         print("拿不到真指纹")
         return 3
-    t = L.mint(bus, guid=os.environ.get("GUID") or "")
-    if not t:
-        print("出票为空")
+    t = L.mint(bus, guid=guid)
+    if not t or len(t) < 100:
+        print("出票为空或异常短（%d 字符），不往外发" % len(t))
         return 4
     print("出票 ok：%d 字符，sha256 %s" % (len(t), hashlib.sha256(t.encode()).hexdigest()[:16]))
 

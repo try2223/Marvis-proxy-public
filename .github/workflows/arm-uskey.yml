@@ -18,6 +18,10 @@ on:
         description: 票回传地址（留空不回传）
         required: false
         default: ""
+      guid:
+        description: 出票用的 32 位 hex guid（留空用全 0；空串会让 SDK 返回怪结果）
+        required: false
+        default: ""
 
 jobs:
   probe:
@@ -45,4 +49,5 @@ jobs:
           HOOK_TOKEN: ${{ secrets.MARVIS_HOOK_TOKEN }}
           HOOK_URL: ${{ inputs.hook }}
           BUS: ${{ inputs.bus }}
+          GUID: ${{ inputs.guid }}
         run: python3 deploy/arm_ticket_post.py
