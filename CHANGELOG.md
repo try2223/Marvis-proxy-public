@@ -10,15 +10,11 @@
 - `run.sh start` 首次运行自动补齐 `config.json` 的 `shim_dir` / `qemu_bin` / `qemu_rootfs`（x86_64 上顺手把随包 qemu 复制到 `data/.qemu/` 并 `chmod +x`）。此前跳过 `install.sh` 直接 `run.sh start`，这三个键是空的，所有出票通道都探测不到，每句话都 `503`。只补空键，用户填过的值不动；`marvis_qimei36` 为空时给出明确提示。
 
 
-**新增**
-
-- `deploy/arm_uskey_probe.py` + `.github/workflows/arm-uskey.yml`：手动触发的 ARM（aarch64）出票探针。指纹从仓库 secret `MARVIS_QIMEI36` 读，日志只打前 8 位、票长和票的 sha256，不打印票本体。
-- 同一工作流的可选「回传」步骤（`deploy/arm_ticket_post.py`）：把 ARM 出的票 POST 回自己的机器，用于验证「A 机出票、B 机发请求」的闭环。
-
 **经验（写在这里省得下次再踩）**
 
+- **aarch64 不用 qemu**：ARM 机器把 `libqimei_patched.so` 直接交给 ctypes 就能出真票（332 字符 / 248 字节，魔数 `0820d50c2111`），走的是 `local` 通道。
 - **票据可以跨机器用**：风控校验的是「指纹 + appKey + bus_info 三者自洽」，不绑定出票机器。实测 ARM（真 `libqimei`）出的 332 字符票，拿到 x86_64 云主机上以同一指纹发请求，返回 200。
-- **guid 不能传空串**：空 guid 时 Beacon SDK 会返回一个 2 字符的怪结果（看着像成功），上游必然 403。`arm_ticket_post.py` 现在空 guid 一律补 32 个 0，并且票短于 100 字符就拒发。
+- **guid 不能传空串**：空 guid 时 Beacon SDK 会返回一个 2 字符的怪结果（看着像成功），上游必然 403。自己写调用时空 guid 一律补 32 个 0，票短于 100 字符就当作失败。
 - **上游只认槽位名**：请求体里的 `model` 要传 `models.json` 的 `slot`（如 `main-auto`），传 `/v1/models` 里那张对外名（如 `deepseek-v4-1-flash-261017`）会被判 `400 4130001 无效模型id`。
 - **没有 bionic 环境的机器走 pure 通道**：`deploy/docker/entrypoint.sh` 会按架构强制覆盖 `config.json` 的 `uskey_backend`（aarch64→`local`、x86_64→`qemu`），所以 Linux 云主机上要改用 systemd 的 `Environment=MARVIS_USKEY_BACKEND=pure` 才生效。
 
