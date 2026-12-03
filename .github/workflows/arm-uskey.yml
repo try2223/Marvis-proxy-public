@@ -1,0 +1,27 @@
+name: arm-uskey
+
+# 手动触发：在 GitHub 的 ARM 机器上验证 local 通道能不能用真指纹出票。
+#
+# 指纹从仓库 secret `MARVIS_QIMEI36` 读，日志里只打前 8 位、长度和票的 sha256，
+# **不会打印票本体**。没配 secret 时这一步会直接失败（exit 2），不会静默跳过。
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    name: ARM 上出一张真票
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 机器与本机库位数
+        run: |
+          uname -m
+          python3 -VV
+          file tools/bionic_shim/libqimei_patched.so tools/bionic_shim/libjni_stub.so tools/bionic_shim/libc.so
+
+      - name: 出票探针（local 通道）
+        env:
+          MARVIS_QIMEI36: ${{ secrets.MARVIS_QIMEI36 }}
+        run: python3 deploy/arm_uskey_probe.py
