@@ -27,7 +27,7 @@ def main():
     import cap.uskey_local as L
 
     q = L.qimei36({})
-    print("qimei36 :", (q[:8] + "…" + q[-4:]) if q else "(空)")
+    print("qimei36 :", (q[:8] + "…") if q else "(空)")   # 只露前 8 位，够对上号就行
     if not q or len(q) != 36:
         print("结论    : 拿不到真指纹（设 MARVIS_QIMEI36 或 config.json 的 marvis_qimei36）")
         return 2
