@@ -204,6 +204,22 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 环境变量优先级高于配置文件：`MARVIS_QIMEI36`、`MARVIS_CONFIG`、`MARVIS_DATA_DIR`、`MARVIS_HOST`、`MARVIS_PORT`、`MARVIS_ADMIN_TOKEN`、`MARVIS_SHIM_DIR`、`MARVIS_USKEY_BACKEND`。
 
 
+## 接入 Magpie
+
+[Magpie](https://github.com/yetone/magpie) 是本机的 AI 网关（默认 `127.0.0.1:3425`）。在 **Providers → 添加 provider → 自定义** 里把本项目加进去，Claude Code、Codex 这些 Agent 就能统一选模型：
+
+| 字段 | 值 |
+| --- | --- |
+| OpenAI Chat Base URL | `http://127.0.0.1:8088/v1` |
+| Anthropic URL | `http://127.0.0.1:8088` |
+| Responses URL | 留空 |
+| API Key | 控制台「密钥」里新建的那把 |
+
+- 本项目没有 `/v1/responses`，这一栏留空；只发 Responses 请求的客户端，交给 Magpie 转成 Chat 协议。
+- Magpie 和本项目不在同一台机器时，把 `config.json` 的 `host` 改成 `0.0.0.0`，地址换成对方的内网 IP。
+- 不要在 Magpie 里配多个 provider 自动轮换：上游按设备指纹判定，轮换会直接撞 `403`。
+
+
 ## 常见问题
 
 **`403 / 4100404`（客户端通用错误：请求被风控拦截）**
