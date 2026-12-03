@@ -23,7 +23,6 @@ trap 'rm -rf "$STAGE"' EXIT INT TERM
 tar -C "$ROOT" \
     --exclude=./data --exclude=./logs --exclude=./backups \
     --exclude=./config.json --exclude=./dev --exclude=./docs \
-    --exclude=./START-HERE.md \
     --exclude=./dist --exclude='./*.tar.gz' --exclude='./*.zip' \
     --exclude='*/__pycache__' --exclude='*.pyc' --exclude=./.git \
     --exclude=./wire-backup --exclude=./native --exclude=./serve.pid \
