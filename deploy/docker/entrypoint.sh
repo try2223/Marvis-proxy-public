@@ -83,10 +83,21 @@ if [ "$MARVIS_USKEY_BACKEND" = "qemu" ]; then
       chmod +x "$DATA/.qemu/mint_uk" 2>/dev/null || true
       MINT="$DATA/.qemu/mint_uk"
     fi
+    # 出票要带账号的 qimei36：mint_uk 走的是 uk(appkey, qimei36, guid, busid, bus_info)，
+    # 没有指纹虽然还能出票（长度够、magic 对），但上游会把票判成 403 4100404。
+    Q36="${MARVIS_QIMEI36:-}"
+    if [ -z "$Q36" ] && [ -f config.json ]; then
+      Q36=$(python3 -c 'import json;print(json.load(open("config.json")).get("marvis_qimei36") or "")' 2>/dev/null) || Q36=""
+    fi
+    # guid 只影响参数校验（空串会被 uk 直接拒成 -2），给全 0 即可
     if [ -z "$MARVIS_SKIP_SELFTEST" ] && [ -x "$MINT" ]; then
+     if [ -z "$Q36" ]; then
+      echo "[entrypoint] 警告：config.json 里没有 marvis_qimei36，跳过 qemu 自检。" \
+           "没有指纹出的票上游会判 403 4100404（先跑 run.sh init 或手填 marvis_qimei36）。" >&2
+     else
       # 注意 `|| true`：set -e 下命令替换失败会直接退出，连报错都来不及打
       OUT=$( cd "$SHIM" && timeout 25 "$MARVIS_QEMU_BIN" -L "$MARVIS_QEMU_ROOTFS" \
-             "$MINT" 'bus_info=1' 2>&1 ) || true
+             "$MINT" 'bus_info=1' "$Q36" '00000000000000000000000000000000' 2>&1 ) || true
       case "$OUT" in
         *'"ok": true'*|*'"ok":true'*)
           echo "[entrypoint] qemu 自检通过：$(printf '%s' "$OUT" | cut -c1-80)" >&2 ;;
@@ -111,6 +122,7 @@ if [ "$MARVIS_USKEY_BACKEND" = "qemu" ]; then
           esac
           exit 1 ;;
       esac
+     fi
     fi
   fi
   export MARVIS_QEMU_BIN MARVIS_QEMU_ROOTFS

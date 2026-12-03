@@ -8,8 +8,21 @@ x86_64 宿主机（大多数免费云主机、PC）加载会报 ELF 类/机器�
   · 用 qemu-user-static 起一个 aarch64 进程去跑（本模块）
   · 或者把出票留在 aarch64 机器上做网关
 
-出票本身是「dlopen + 调 UKInstance*」的纯用户态动作，不需要 Android 运行时，
+出票本身是「dlopen + 调 Java 层 native `uk()`」的纯用户态动作，不需要 Android 运行时，
 所以 qemu 里只需要一份 aarch64 的 libc 与那个小程序（`tools/bionic_shim/mint_uk`）。
+
+## 为什么必须把 qimei36 递进去（2026-12-03 修）
+
+早期小程序调的是 SDK 封装层 `UKInstanceInit/UKInstanceGetUSkey`，设备指纹由 SDK
+在进程环境里自己「猜」（qemu 里是垫片伪造的 vivo 参数），与 `config.json` 里账号的
+`marvis_qimei36` 无关 → 票能出，但上游一律 `403 4100404`。
+真入口是 Java 层注册的 native：
+
+    uk(appkey, qimei36, guid, busid, bus_info)     # 顺序不能变
+
+qimei36 由调用方给，`guid` 必须非空（空串直接返回 `-2`）。
+现在 `mint_uk` 走这条入口，qimei36 从 `config.json` 的 `marvis_qimei36` 取，
+出票格式与 aarch64 上 `local` 通道完全一致（332 字符 / 248 字节，魔数 `0820d50c2111`）。
 
 ## 依赖
 
@@ -203,6 +216,24 @@ def available(config=None):
     return bool(probe(config).get("ok"))
 
 
+def _qimei36(config, qimei=None):
+    """出票要用的设备指纹：参数 > 环境变量 > config.json 的 marvis_qimei36。
+
+    为什么要自己取：qemu 里跑的 libqimei 只认调用方递给它的 qimei36
+    （Java 层 uk(appkey, qimei36, guid, busid, bus_info) 的第 2 个参数）。
+    以前用 UKInstance* 那套封装层，指纹由 SDK 在进程环境里自己猜，
+    qemu 里猜出来的永远是垫片伪造的 vivo 参数 → 上游 403 4100404。
+    """
+    v = (qimei or "").strip()
+    if v:
+        return v
+    try:
+        from cap import uskey_local
+        return (uskey_local.qimei36(config) or "").strip()
+    except Exception:
+        return ((config or {}).get("marvis_qimei36") or "").strip()
+
+
 def mint(bus_info, guid="", openid="", login_type="6", timeout=None, qimei=None, config=None):
     """在 qemu 里跑 mint_uk 拿票。失败返回 ""。"""
     if not bus_info:
@@ -211,17 +242,23 @@ def mint(bus_info, guid="", openid="", login_type="6", timeout=None, qimei=None,
     p = probe(config)
     if not p.get("ok"):
         return ""
+    q36 = _qimei36(config, qimei)
+    if not q36:
+        # 没指纹就不出票：随机/自猜的指纹上游必拒（403 4100404），
+        # 让它明确失败，好让 _AUTO_ORDER 继续往下试别的通道。
+        return ""
     cmd = [p["bin"]]
     if p.get("rootfs"):
         cmd += ["-L", p["rootfs"]]
     if p.get("mode") == "py":
-        cmd += [p["py"], p["script"], bus_info]
+        cmd += [p["py"], p["script"], bus_info, q36, guid or ""]
     else:
-        cmd += [p["exe"], bus_info]
+        cmd += [p["exe"], bus_info, q36, guid or ""]
     env = dict(os.environ)
     # 垫片按 soname 认领需要能被 ld.so 找到；小程序里也会按 ./ 相对路径 dlopen 一遍
     env["LD_LIBRARY_PATH"] = p["shim"] + ":" + env.get("LD_LIBRARY_PATH", "")
     env["MARVIS_SHIM_DIR"] = p["shim"]
+    env["MARVIS_QIMEI36"] = q36          # 小程序读 argv[2]，这里再兜一层
     env["QEMU_LD_PREFIX"] = p.get("rootfs") or env.get("QEMU_LD_PREFIX", "")
     try:
         r = subprocess.run(cmd, cwd=p["shim"], env=env, capture_output=True,
