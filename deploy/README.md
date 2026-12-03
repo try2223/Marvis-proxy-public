@@ -92,7 +92,7 @@ x86_64 容器启动时先跑一次出票自检（`[entrypoint] qemu 自检通过
 sh deploy/linux/make_tarball.sh                 # 产物在 dist/，含大小与 sha256
 
 # 1) 解包 → 体检 → 装
-tar -xzf marvis-proxy-0.3.1.tar.gz && cd marvis-proxy-0.3.1
+tar -xzf marvis-proxy-0.3.3.tar.gz && cd marvis-proxy-0.3.3
 sudo sh install.sh --check                      # 只体检，不改任何文件
 sudo sh install.sh --systemd --qimei <36位十六进制>
 
@@ -109,6 +109,10 @@ curl -s http://127.0.0.1:8088/health | head -c 200
 2. 没有 `config.json` 时用 `config.example.json` 打底（示例里不带任何指纹与路径）；
 3. aarch64 用仓库垫片；x86_64 用随包静态 qemu（`tools/qemu/` 含 `qemu-aarch64` 与 `rootfs/lib/` 下四个 aarch64 glibc）；随包缺失时才回退 `apt install qemu-user-static + libc6:arm64`；
 4. 把 `shim_dir` / `uskey_backend`（必要时 `qemu_*`）与 `--qimei` 写进 `config.json`。
+
+不想装成服务、只想前台跑起来的话，`sh run.sh start` 就够了——它首次运行会自己补
+`shim_dir` / `qemu_bin` / `qemu_rootfs`（x86_64 上顺手把随包 qemu 复制到 `data/.qemu/`），
+所以也可以只填 `marvis_qimei36` 就直接 `sh run.sh start`；已经填过值的键不会被覆盖。
 
 装成开机自启（按真实路径改写 unit、启动并等 `/health`，顺带装 `/etc/logrotate.d/marvis-proxy`）：
 

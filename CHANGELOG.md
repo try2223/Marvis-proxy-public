@@ -16,7 +16,7 @@
 - **票据可以跨机器用**：风控校验的是「指纹 + appKey + bus_info 三者自洽」，不绑定出票机器。实测 ARM（真 `libqimei`）出的 332 字符票，拿到 x86_64 云主机上以同一指纹发请求，返回 200。
 - **guid 不能传空串**：空 guid 时 Beacon SDK 会返回一个 2 字符的怪结果（看着像成功），上游必然 403。自己写调用时空 guid 一律补 32 个 0，票短于 100 字符就当作失败。
 - **上游只认槽位名**：请求体里的 `model` 要传 `models.json` 的 `slot`（如 `main-auto`），传 `/v1/models` 里那张对外名（如 `deepseek-v4-1-flash-261017`）会被判 `400 4130001 无效模型id`。
-- **没有 bionic 环境的机器走 pure 通道**：`deploy/docker/entrypoint.sh` 会按架构强制覆盖 `config.json` 的 `uskey_backend`（aarch64→`local`、x86_64→`qemu`），所以 Linux 云主机上要改用 systemd 的 `Environment=MARVIS_USKEY_BACKEND=pure` 才生效。
+- **入口脚本会按架构压过 `config.json`**：`deploy/docker/entrypoint.sh` 在没设 `MARVIS_USKEY_BACKEND` 时强制覆盖 `uskey_backend`（aarch64→`local`、x86_64→`qemu`）。所以想换通道别只改 `config.json`，要在 systemd 单元（或容器 env）里设 `MARVIS_USKEY_BACKEND`。0.3.3 修好 qemu 指纹之后，x86_64 已经不需要绕道 `pure` 通道了。
 
 ## 0.3.2 — 2026-12-02
 
