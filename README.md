@@ -222,17 +222,6 @@ magpie import "magpie://import?name=Marvis%20Proxy&id=marvis-proxy&chat=http%3A%
 
 导入后 Magpie 会问你要 API Key，填控制台「密钥」页里新建的那把就行。
 
-### 插件方式
-
-装成 Magpie 插件后，供应商叫 `Marvis Proxy`，模型列表跟着反代的 `/v1/models` 实时更新：
-
-```sh
-magpie plugin add github:yy158358/marvis-proxy-magpie-plugin
-magpie plugin login marvis
-```
-
-插件源码在 [marvis-proxy-magpie-plugin](https://github.com/yy158358/marvis-proxy-magpie-plugin)。
-
 ### 手动添加
 
 | 字段 | 值 |
@@ -242,7 +231,7 @@ magpie plugin login marvis
 | Responses URL | 留空 |
 | API Key | 控制台「密钥」里新建的那把 |
 
-- 上面三种方式写的都是 `127.0.0.1:8088`：Magpie 和本项目在同一台机器上可直接用；不在同一台时，把 `config.json` 的 `host` 改成 `0.0.0.0`，再在 Magpie 里把地址改成对方的内网 IP。
+- 上面两种方式写的都是 `127.0.0.1:8088`：Magpie 和本项目在同一台机器上可直接用；不在同一台时，把 `config.json` 的 `host` 改成 `0.0.0.0`，再在 Magpie 里把地址改成对方的内网 IP。
 - 本项目没有 `/v1/responses`，这一栏留空；只发 Responses 请求的客户端，交给 Magpie 转成 Chat 协议。
 - 不要在 Magpie 里配多个 provider 自动轮换：上游按设备指纹判定，轮换会直接撞 `403`。
 
