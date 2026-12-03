@@ -277,6 +277,9 @@ jobs:
           print("models:", len(d))'
 
       - name: 独立出一张票（不经过服务，直接验通道）
+        env:
+          # mint_uk 必须拿指纹才出票（没有就退 2 分），这里给它一个固定假指纹
+          MARVIS_QIMEI36: 0123456789abcdef0123456789abcdef
         run: |
           python3 - "${{ matrix.chan }}" "${{ matrix.ticket }}" <<'PY'
           import json, os, subprocess, sys
