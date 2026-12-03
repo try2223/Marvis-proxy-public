@@ -1,31 +1,27 @@
-# 马维斯反代（marvis-proxy）
+<div align="center">
 
-把马维斯账号里的对话与文生图能力，包装成本机可用的 **OpenAI / Anthropic 兼容接口**。
-纯 Python 标准库实现，不装任何第三方包，默认只监听 `127.0.0.1`。
+# 马维斯反代
 
-同一份代码同时支持 Windows、Linux、Android（Termux / PRoot），也带了 Docker 镜像。
-启动后打开 <http://127.0.0.1:8088/> 就是 Web 控制台。
+**Marvis-proxy** — 把马维斯账号里的对话与文生图，封装成本机可用的 OpenAI / Anthropic 兼容接口
 
-[![Release](https://img.shields.io/github/v/release/yy158358/Marvis-proxy-public?sort=semver)](https://github.com/yy158358/Marvis-proxy-public/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Termux%20%7C%20Docker-lightgrey)](https://github.com/yy158358/Marvis-proxy-public#安装)
-[![Dependencies](https://img.shields.io/badge/dependencies-none-success)](https://github.com/yy158358/Marvis-proxy-public)
+[![Release](https://img.shields.io/github/v/release/yy158358/Marvis-proxy-public?sort=semver&style=flat-square&color=1f6feb)](https://github.com/yy158358/Marvis-proxy-public/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-1f6feb?style=flat-square)](LICENSE) [![Python](https://img.shields.io/badge/python-3.8%2B-1f6feb?style=flat-square)](https://www.python.org/) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Android%20%7C%20Docker-6e7781?style=flat-square)](https://github.com/yy158358/Marvis-proxy-public#安装)
 
-**能接什么**：任何填 Base URL + key 的 OpenAI / Anthropic 兼容客户端 —— Cherry Studio、NextChat、LibreChat、Cline、Claude Code、Open WebUI，以及脚本里的 `openai` / `anthropic` SDK。
+</div>
 
-**能在哪跑**：Windows · Linux（x86_64 / aarch64）· Android（Termux / PRoot）· Docker。macOS 与 32 位 ARM 暂无出票通道，不推荐。
-
-> 只想先用起来：下载对应平台的 Release 包 → `python3 deploy/check.py` 体检 → 起服务 → 打开 <http://127.0.0.1:8088/>。首次使用请务必先读下面的 [风控须知](#风控须知)。
+- 🖥 **平台** — Windows · Linux（x86_64 / aarch64）· Android（Termux / PRoot）· Docker；macOS 与 32 位 ARM 没有出票通道
+- 🔌 **客户端** — Cherry Studio · NextChat · LibreChat · Cline · Claude Code · Open WebUI，以及脚本里的 `openai` / `anthropic` SDK
+- 📦 **依赖** — 无。Python 3.8+ 标准库，拷过去就能跑，默认只监听 `127.0.0.1`
+- 🔐 **数据** — 配置、账号、日志、生成的文件全在本机 SQLite，不外发
 
 ## 快速开始
 
-> 还没装上？先看下方 [安装](#安装)：从 Releases 下载对应平台的包并解压。
+1. **下载**：去 [Releases](https://github.com/yy158358/Marvis-proxy-public/releases) 下对应平台的包——Windows 用 `zip`，Linux / Termux / Docker 用 `tar.gz`，解压。
+2. **体检**：`python3 deploy/check.py`，显示「全部就绪」就能出票。
+3. **启动**：`sh run.sh start`（Windows 用 `run.bat`，Linux 可 `sudo sh install.sh --systemd` 装服务）。
+4. **接线**：打开 <http://127.0.0.1:8088/> → 账号池「＋加号」扫码登录 → 密钥「新建」拿 key → 填进任意兼容客户端。
 
-1. 启动服务，打开控制台。
-2. **账号池 → ＋加号**：用客户端扫二维码，或把登录落地页整段贴回来兑换。
-3. **密钥 → 新建 key**：填名字（必填）和备注，生成后把全文复制走（之后只显示掩码，可点「复制」）。
-4. 在任意 OpenAI / Anthropic 兼容客户端里填 Base URL 与这把 key。
+<details>
+<summary><b>请求示例：对话 / Anthropic / 文生图（点击展开）</b></summary>
 
 ```sh
 # OpenAI 协议
@@ -40,11 +36,8 @@ curl http://127.0.0.1:8088/v1/messages \
   -H "anthropic-version: 2023-06-01" \
   -H "Content-Type: application/json" \
   -d '{"model":"claude-sonnet-4-5","max_tokens":256,"messages":[{"role":"user","content":"你好"}]}'
-```
 
-生成图片：
-
-```sh
+# 文生图
 curl http://127.0.0.1:8088/v1/images/generations \
   -H "Authorization: Bearer mvk_你的key" \
   -H "Content-Type: application/json" \
@@ -54,20 +47,17 @@ curl http://127.0.0.1:8088/v1/images/generations \
 `size` 可以写 `1024`（正方形，走白名单）或 `1024x768`（非正方形，每边 256–2048，长短边不超过 3:1）。
 `wait: false` 时返回任务 id，用 `/v1/images/tasks/<id>` 查进度。
 
----
-
-安装与平台差异见下方 [安装](#安装)。
+</details>
 
 ## 风控须知
 
-> ⚠️ **风控提示**：上游按「设备指纹 + 登录态 + 出口 IP」三者关联判断，不是只看 key。
-> - 一个 `qimei36` 只给一台机器用。多台同时用会互相踩，全部被拒（`403 / 4100404`）。
-> - 最容易触发的三种情况：刚登录的号、机房或共享出口 IP、突发高并发。被限后观察到的规律是 24 小时起步，再次发生约 48 小时。
-> - **加号别贪快：短时间内连加超过两个号会直接招来风控**（新号一登录就 `403 / 4100404`，严重时整池暂停）。加完一个先观察十几分钟，确认能正常出话再加下一个。
-> - 一旦命中 `403 / 4100404` 就停手，别继续重试——继续打只会延长限制，还可能连带同号其它设备。
-> - 本项目只做协议转换，不提供任何绕过风控的手段，也不保证账号可用性。
+上游按「设备指纹 + 登录态 + 出口 IP」三者关联判断，不是只看 key。下面五条决定了它能不能长期可用：
 
----
+1. **一个 `qimei36` 只给一台机器用。** 多台同时用会互相踩，全部被拒（`403 / 4100404`）。
+2. **最容易触发的三种情况**：刚登录的号、机房或共享出口 IP、突发高并发。被限后观察到的规律是 24 小时起步，再次发生约 48 小时。
+3. **加号别贪快**：短时间内连加超过两个号会直接招来风控（新号一登录就 `403 / 4100404`，严重时整池暂停）。加完一个先观察十几分钟，确认能正常出话再加下一个。
+4. **一旦命中 `403 / 4100404` 就停手**，别继续重试——继续打只会延长限制，还可能连带同号其它设备。
+5. 本项目只做协议转换，**不提供任何绕过风控的手段**，也不保证账号可用性。
 
 ## 功能
 
@@ -83,19 +73,18 @@ curl http://127.0.0.1:8088/v1/images/generations \
 | 文本护栏 | `sanitize.json` 里的规则，热加载，用来改写会被上游拒绝的固定句式 |
 | 全本地 | 配置、数据库、日志、生成的文件都在本机，不外发 |
 
----
 
 ## 实现方式
 
 | 层 | 位置 | 做什么 |
 |---|---|---|
-| 入口 | `serve.py` | 单进程 `ThreadingHTTPServer`，路由、鉴权、静态文件 |
-| 协议翻译 | `api/` | OpenAI / Anthropic 请求 ↔ 上游请求，SSE 流式透传，错误码归一 |
-| 上游适配 | `cap/` | 对话、生图、登录态、余额、出票通道（按平台选可用实现） |
-| 基础设施 | `core/` | 账号池、SQLite 存储、任务队列、备份、配置路径 |
-| 控制台 | `console/static/` | 普通 ES module + 一份 CSS，不打包、不构建、无依赖 |
-| 工具 | `tools/` | 自检、备份、管理命令行、生图 MCP、移动端运行时资产 |
-| 部署 | `deploy/` | `check.py` 体检、`linux/install.sh` 装服务、`docker/` 镜像、`remote_test.sh` 远端验证 |
+| &nbsp;入口&nbsp; | `serve.py` | 单进程 `ThreadingHTTPServer`，路由、鉴权、静态文件 |
+| &nbsp;协议翻译&nbsp; | `api/` | OpenAI / Anthropic 请求 ↔ 上游请求，SSE 流式透传，错误码归一 |
+| &nbsp;上游适配&nbsp; | `cap/` | 对话、生图、登录态、余额、出票通道（按平台选可用实现） |
+| &nbsp;基础设施&nbsp; | `core/` | 账号池、SQLite 存储、任务队列、备份、配置路径 |
+| &nbsp;控制台&nbsp; | `console/static/` | 普通 ES module + 一份 CSS，不打包、不构建、无依赖 |
+| &nbsp;工具&nbsp; | `tools/` | 自检、备份、管理命令行、生图 MCP、移动端运行时资产 |
+| &nbsp;部署&nbsp; | `deploy/` | `check.py` 体检、`linux/install.sh` 装服务、`docker/` 镜像、`remote_test.sh` 远端验证 |
 
 几个实现上的取舍：
 
@@ -106,7 +95,6 @@ curl http://127.0.0.1:8088/v1/images/generations \
 - **状态都在本地**：`data/marvis.db` 一张库管账号、用量、任务、密钥；备份就是拷这个文件。
 - **出票不依赖客户端常驻**：arm64 与 x86_64 走随包垫片 / 随包 qemu，Windows 才需要官方客户端。
 
----
 
 ## 安装
 
@@ -183,7 +171,6 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 | `python3 deploy/check.py` | 体检：垫片、qemu、依赖闭包、配置、端口 |
 | `python3 tools/admin.py key new --note 我的客户端` | 命令行建一把 key |
 
----
 
 ## 配置
 
@@ -205,7 +192,6 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 
 环境变量优先级高于配置文件：`MARVIS_QIMEI36`、`MARVIS_CONFIG`、`MARVIS_DATA_DIR`、`MARVIS_HOST`、`MARVIS_PORT`、`MARVIS_ADMIN_TOKEN`、`MARVIS_SHIM_DIR`、`MARVIS_USKEY_BACKEND`。
 
----
 
 ## 常见问题
 
@@ -250,7 +236,6 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 `data/marvis.db` 就是全部状态；控制台「概览 → 备份」或 `python3 tools/backup_now.py` 会打一个带时间戳的包。
 恢复时停服务、换回 db 再启动。
 
----
 
 ## 贡献
 
@@ -259,7 +244,6 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 - 不要提交 `data/`、`logs/`、`backups/`、`config.json`、任何账号凭据或本地缓存。
 - 保持「只用标准库」这条线；引入第三方依赖的 PR 需要先讨论。
 
----
 
 ## 许可
 
