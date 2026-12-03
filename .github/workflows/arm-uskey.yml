@@ -4,8 +4,20 @@ name: arm-uskey
 #
 # 指纹从仓库 secret `MARVIS_QIMEI36` 读，日志里只打前 8 位、长度和票的 sha256，
 # **不会打印票本体**。没配 secret 时这一步会直接失败（exit 2），不会静默跳过。
+#
+# 传了 hook 输入时，再把票 POST 回自己的机器（token 走 secret `MARVIS_HOOK_TOKEN`），
+# 用来做「ARM 出的票拿到别的机器上发请求还认不认」的闭环测试。
 on:
   workflow_dispatch:
+    inputs:
+      bus:
+        description: 出票用的 bus_info（留空用内置的）
+        required: false
+        default: ""
+      hook:
+        description: 票回传地址（留空不回传）
+        required: false
+        default: ""
 
 jobs:
   probe:
@@ -25,3 +37,12 @@ jobs:
         env:
           MARVIS_QIMEI36: ${{ secrets.MARVIS_QIMEI36 }}
         run: python3 deploy/arm_uskey_probe.py
+
+      - name: 把票回传（仅当传了 hook）
+        if: inputs.hook != ''
+        env:
+          MARVIS_QIMEI36: ${{ secrets.MARVIS_QIMEI36 }}
+          HOOK_TOKEN: ${{ secrets.MARVIS_HOOK_TOKEN }}
+          HOOK_URL: ${{ inputs.hook }}
+          BUS: ${{ inputs.bus }}
+        run: python3 deploy/arm_ticket_post.py
