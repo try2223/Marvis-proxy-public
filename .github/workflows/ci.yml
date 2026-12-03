@@ -72,6 +72,11 @@ jobs:
           fi
 
       - name: 文件体检
+        # 这一台是 x86_64 Linux，qemu 通道的真跑自检会执行 aarch64 的 mint_uk；
+        # 它必须拿到指纹才肯出票（没有指纹时 check.py 自己会判为「跳过」）。
+        # 这里给一个固定假指纹，让自检真的跑完一遍出票链路。
+        env:
+          MARVIS_QIMEI36: 0123456789abcdef0123456789abcdef
         run: python3 deploy/check.py
 
   # ---------------------------------------------------------------- Windows

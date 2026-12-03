@@ -93,23 +93,32 @@ def cfg():
         return {}
 
 
-def qemu_selftest(qbin, rootfs, shim):
+def qemu_selftest(qbin, rootfs, shim, qimei36=""):
     """在 x86_64 上真的执行一次 mint_uk。
 
     返回 (ok, 说明行列表)。这是「这台机器到底能不能出票」的唯一硬证据：
     文件在不在、权限对不对，都不如真跑一次来得可靠。
+    ok 为 None 表示这次没条件真跑（比如没配指纹），不该算成失败。
     """
     lines = []
     prefix = ["-L", rootfs] if os.path.isdir(rootfs) else []
     exe = os.path.join(shim, "mint_uk")
     if not os.path.exists(exe):
         return None, ["  [跳过] %s 不存在，qemu 通道用不了" % exe]
+    q36 = (qimei36 or os.environ.get("MARVIS_QIMEI36") or "").strip()
+    if not q36:
+        lines.append("实跑自检（qemu + mint_uk）—— 跳过：还没配设备指纹。")
+        lines.append("         mint_uk 必须拿真指纹出票，没有指纹只能证明「进程起得来」。")
+        lines.append("         → 跑 sh deploy/linux/install.sh --qimei <36位十六进制> 之后再来自检")
+        return None, lines
     lines.append("实跑自检（qemu + mint_uk）—— 这一步在这台机器的内核上真的执行一次 aarch64 程序：")
     t0 = time.time()
     rc, out = None, ""
+    env = dict(os.environ)
+    env["MARVIS_QIMEI36"] = q36
     try:
         r = subprocess.run([qbin] + prefix + ["./mint_uk", "bus_info=1"],
-                           cwd=shim, capture_output=True, text=True, timeout=60)
+                           cwd=shim, capture_output=True, text=True, timeout=60, env=env)
         rc, out = r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
     except Exception as e:
         rc, out = -1, "%s: %s" % (type(e).__name__, e)
@@ -118,6 +127,10 @@ def qemu_selftest(qbin, rootfs, shim):
     if rc == 0 and isinstance(got, dict) and got.get("ok") is True:
         lines.append("  [OK  ] 出票 %s 字符，%.0f ms" % (len(got.get("uskey") or ""), ms))
         return True, lines
+    if isinstance(got, dict) and "qimei36" in str(got.get("error") or ""):
+        lines.append("  [跳过] 没配指纹（%s），实跑没法做" % got.get("error"))
+        lines.append("         → 先 install.sh --qimei，再来自检")
+        return None, lines
     lines.append("  [失败] qemu 跑不动 mint_uk（退出码 %s，%.0f ms）" % (rc, ms))
     lines.append("         输出：%s" % (out[:200].replace("\n", " / ") or "（空——进程什么都没打印）"))
     why = _hetero_exec_hint()
@@ -307,7 +320,7 @@ def main():
     # x86_64 上真跑一次：文件在不在、权限对不对，都不如真执行一次可靠
     if want_qemu and os.access(os.path.join(QM, "qemu-aarch64"), os.X_OK):
         okq, lines = qemu_selftest(os.path.join(QM, "qemu-aarch64"),
-                                   os.path.join(QM, "rootfs"), SHIM)
+                                   os.path.join(QM, "rootfs"), SHIM, q36)
         for ln in lines:
             print(ln)
         if okq is False:
