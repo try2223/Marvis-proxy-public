@@ -288,7 +288,10 @@ jobs:
           if chan == "qemu":
               cfg = json.load(open("config.json"))
               qbin, qroot = cfg["qemu_bin"], cfg["qemu_rootfs"]
-              out = subprocess.run([qbin, "-L", qroot, "./mint_uk", "bus_info=1"],
+              # mint_uk <bus_info> [qimei36] [guid]：guid 不能空，空串会退成 2 字符怪票
+              q36 = os.environ.get("MARVIS_QIMEI36") or "0123456789abcdef0123456789abcdef"
+              guid = "0123456789abcdef0123456789abcdef"
+              out = subprocess.run([qbin, "-L", qroot, "./mint_uk", "bus_info=1", q36, guid],
                                    cwd=shim, capture_output=True, text=True, timeout=90)
               text = (out.stdout or "") + (out.stderr or "")
               print(text[-400:])
