@@ -206,7 +206,21 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 
 ## 接入 Magpie
 
-[Magpie](https://github.com/yetone/magpie) 是本机的 AI 网关（默认 `127.0.0.1:3425`）。在 **Providers → 添加 provider → 自定义** 里把本项目加进去，Claude Code、Codex 这些 Agent 就能统一选模型：
+[Magpie](https://github.com/yetone/magpie) 是本机的 AI 网关（默认 `127.0.0.1:3425`）。在它里面添加一次本项目，Claude Code、Codex 这些 Agent 就能统一选模型。
+
+**一键导入**（Magpie 官方的导入链接，打开后先展示要添加的内容，按「添加」才保存）：
+
+[→ 把 Marvis Proxy 添加到 Magpie](https://usemagpie.ai/import#name=Marvis%20Proxy&id=marvis-proxy&chat=http%3A%2F%2F127.0.0.1%3A8088%2Fv1&anthropic=http%3A%2F%2F127.0.0.1%3A8088&website=https%3A%2F%2Fgithub.com%2Fyy158358%2FMarvis-proxy-public&icon=https%3A%2F%2Fcdn.jsdelivr.net%2Fgh%2Fyy158358%2FMarvis-proxy-public%40main%2Fdocs%2Ficon.svg)
+
+命令行也可以：
+
+```sh
+magpie import "magpie://import?name=Marvis%20Proxy&id=marvis-proxy&chat=http%3A%2F%2F127.0.0.1%3A8088%2Fv1&anthropic=http%3A%2F%2F127.0.0.1%3A8088&website=https%3A%2F%2Fgithub.com%2Fyy158358%2FMarvis-proxy-public&icon=https%3A%2F%2Fcdn.jsdelivr.net%2Fgh%2Fyy158358%2FMarvis-proxy-public%40main%2Fdocs%2Ficon.svg"
+```
+
+导入后 Magpie 会问你要 API Key，填控制台「密钥」页里新建的那把就行。链接里固定写的是 `127.0.0.1:8088`：Magpie 和本项目在同一台机器上可直接用；不在同一台时，把 `config.json` 的 `host` 改成 `0.0.0.0`，再在 Magpie 里把地址改成对方的内网 IP。
+
+也可以手动填：
 
 | 字段 | 值 |
 | --- | --- |
@@ -216,7 +230,6 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 | API Key | 控制台「密钥」里新建的那把 |
 
 - 本项目没有 `/v1/responses`，这一栏留空；只发 Responses 请求的客户端，交给 Magpie 转成 Chat 协议。
-- Magpie 和本项目不在同一台机器时，把 `config.json` 的 `host` 改成 `0.0.0.0`，地址换成对方的内网 IP。
 - 不要在 Magpie 里配多个 provider 自动轮换：上游按设备指纹判定，轮换会直接撞 `403`。
 
 
