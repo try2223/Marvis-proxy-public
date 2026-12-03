@@ -6,6 +6,60 @@
 同一份代码同时支持 Windows、Linux、Android（Termux / PRoot），也带了 Docker 镜像。
 启动后打开 <http://127.0.0.1:8088/> 就是 Web 控制台。
 
+[![Release](https://img.shields.io/github/v/release/yy158358/Marvis-proxy-public?sort=semver)](https://github.com/yy158358/Marvis-proxy-public/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Termux%20%7C%20Docker-lightgrey)](https://github.com/yy158358/Marvis-proxy-public#安装)
+[![Dependencies](https://img.shields.io/badge/dependencies-none-success)](https://github.com/yy158358/Marvis-proxy-public)
+
+**能接什么**：任何填 Base URL + key 的 OpenAI / Anthropic 兼容客户端 —— Cherry Studio、NextChat、LibreChat、Cline、Claude Code、Open WebUI，以及脚本里的 `openai` / `anthropic` SDK。
+
+**能在哪跑**：Windows · Linux（x86_64 / aarch64）· Android（Termux / PRoot）· Docker。macOS 与 32 位 ARM 暂无出票通道，不推荐。
+
+> 只想先用起来：下载对应平台的 Release 包 → `python3 deploy/check.py` 体检 → 起服务 → 打开 <http://127.0.0.1:8088/>。首次使用请务必先读下面的 [风控须知](#风控须知)。
+
+## 快速开始
+
+> 还没装上？先看下方 [安装](#安装)：从 Releases 下载对应平台的包并解压。
+
+1. 启动服务，打开控制台。
+2. **账号池 → ＋加号**：用客户端扫二维码，或把登录落地页整段贴回来兑换。
+3. **密钥 → 新建 key**：填名字（必填）和备注，生成后把全文复制走（之后只显示掩码，可点「复制」）。
+4. 在任意 OpenAI / Anthropic 兼容客户端里填 Base URL 与这把 key。
+
+```sh
+# OpenAI 协议
+curl http://127.0.0.1:8088/v1/chat/completions \
+  -H "Authorization: Bearer mvk_你的key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-1-flash-261017","messages":[{"role":"user","content":"你好"}]}'
+
+# Anthropic 协议
+curl http://127.0.0.1:8088/v1/messages \
+  -H "x-api-key: mvk_你的key" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-sonnet-4-5","max_tokens":256,"messages":[{"role":"user","content":"你好"}]}'
+```
+
+生成图片：
+
+```sh
+curl http://127.0.0.1:8088/v1/images/generations \
+  -H "Authorization: Bearer mvk_你的key" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"一只橘猫坐在窗台上，写实风格","size":"768x512","wait":true}'
+```
+
+`size` 可以写 `1024`（正方形，走白名单）或 `1024x768`（非正方形，每边 256–2048，长短边不超过 3:1）。
+`wait: false` 时返回任务 id，用 `/v1/images/tasks/<id>` 查进度。
+
+---
+
+安装与平台差异见下方 [安装](#安装)。
+
+## 风控须知
+
 > ⚠️ **风控提示**：上游按「设备指纹 + 登录态 + 出口 IP」三者关联判断，不是只看 key。
 > - 一个 `qimei36` 只给一台机器用。多台同时用会互相踩，全部被拒（`403 / 4100404`）。
 > - 最容易触发的三种情况：刚登录的号、机房或共享出口 IP、突发高并发。被限后观察到的规律是 24 小时起步，再次发生约 48 小时。
@@ -128,42 +182,6 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 | `run.bat stop` / `./run.sh stop` | 停掉后台进程 |
 | `python3 deploy/check.py` | 体检：垫片、qemu、依赖闭包、配置、端口 |
 | `python3 tools/admin.py key new --note 我的客户端` | 命令行建一把 key |
-
----
-
-## 快速上手
-
-1. 启动服务，打开控制台。
-2. **账号池 → ＋加号**：用客户端扫二维码，或把登录落地页整段贴回来兑换。
-3. **密钥 → 新建 key**：填名字（必填）和备注，生成后把全文复制走（之后只显示掩码，可点「复制」）。
-4. 在任意 OpenAI / Anthropic 兼容客户端里填 Base URL 与这把 key。
-
-```sh
-# OpenAI 协议
-curl http://127.0.0.1:8088/v1/chat/completions \
-  -H "Authorization: Bearer mvk_你的key" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"deepseek-v4-1-flash-261017","messages":[{"role":"user","content":"你好"}]}'
-
-# Anthropic 协议
-curl http://127.0.0.1:8088/v1/messages \
-  -H "x-api-key: mvk_你的key" \
-  -H "anthropic-version: 2023-06-01" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"claude-sonnet-4-5","max_tokens":256,"messages":[{"role":"user","content":"你好"}]}'
-```
-
-生成图片：
-
-```sh
-curl http://127.0.0.1:8088/v1/images/generations \
-  -H "Authorization: Bearer mvk_你的key" \
-  -H "Content-Type: application/json" \
-  -d '{"prompt":"一只橘猫坐在窗台上，写实风格","size":"768x512","wait":true}'
-```
-
-`size` 可以写 `1024`（正方形，走白名单）或 `1024x768`（非正方形，每边 256–2048，长短边不超过 3:1）。
-`wait: false` 时返回任务 id，用 `/v1/images/tasks/<id>` 查进度。
 
 ---
 
