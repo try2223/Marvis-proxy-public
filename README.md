@@ -13,6 +13,17 @@
 - 📦 **依赖** — 无。Python 3.8+ 标准库，拷过去就能跑，默认只监听 `127.0.0.1`
 - 🔐 **数据** — 配置、账号、日志、生成的文件全在本机 SQLite，不外发
 
+## 界面
+
+<p align="center"><img src="docs/screenshots/overview.png" width="880" alt="控制台概览"></p>
+
+<table>
+<tr>
+<td><img src="docs/screenshots/accounts.png" width="430" alt="账号池"></td>
+<td><img src="docs/screenshots/usage.png" width="430" alt="用量统计"></td>
+</tr>
+</table>
+
 ## 快速开始
 
 1. **下载**：去 [Releases](https://github.com/yy158358/Marvis-proxy-public/releases) 下对应平台的包——Windows 用 `zip`，Linux / Termux / Docker 用 `tar.gz`，解压。
