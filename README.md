@@ -9,7 +9,7 @@
 </div>
 
 - 🖥 **平台** — Windows · Linux（x86_64 / aarch64）· Android（Termux / PRoot）· Docker；macOS 与 32 位 ARM 没有出票通道
-- 🔌 **客户端** — Cherry Studio · NextChat · LibreChat · Cline · Claude Code · Open WebUI，以及脚本里的 `openai` / `anthropic` SDK
+- 🔌 **客户端** — 任何能填 Base URL + API Key 的 OpenAI / Anthropic 兼容客户端，以及脚本里的 `openai` / `anthropic` SDK
 - 📦 **依赖** — 无。Python 3.8+ 标准库，拷过去就能跑，默认只监听 `127.0.0.1`
 - 🔐 **数据** — 配置、账号、日志、生成的文件全在本机 SQLite，不外发
 
